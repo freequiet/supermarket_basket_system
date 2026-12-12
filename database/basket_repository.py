@@ -6,6 +6,7 @@ import sqlite3
 from typing import Any
 
 import pandas as pd
+import re
 
 from database.database_manager import DatabaseManager
 
@@ -100,7 +101,7 @@ class BasketRepository:
         item_description: str,
     ) -> dict[str, int]:
         """Create a single purchase record, finding or creating its basket with import_id=NULL."""
-        normalized_item = item_description.strip().lower()
+        normalized_item =  re.sub(r"\s+", " ", str(item_description).strip()).lower()
         if not normalized_item:
             raise ValueError("Item description cannot be empty.")
 
@@ -259,7 +260,7 @@ class BasketRepository:
 
     def update_record_item(self, record_id: int, new_item_description: str) -> bool:
         """Update only item_description (normalized) for a given record_id."""
-        normalized = new_item_description.strip().lower()
+        normalized = re.sub(r"\s+", " ", str(new_item_description).strip()).lower()
         if not normalized:
             raise ValueError("Updated item description cannot be empty.")
 
