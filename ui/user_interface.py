@@ -22,18 +22,35 @@ from services.visualisation_service import VisualisationService
 class UserInterface:
     """Renders pages, filters, CRUD controls, charts, and association explorer in Streamlit."""
 
-    NAV_ITEMS: tuple[str, ...] = (
-        "Dashboard",
-        "Import Data",
-        "Purchase Records Management",
-        "Basket Search",
-        "Most Active Members",
-        "Member Purchase History",
-        "Item Popularity",
-        "Item Repeat Purchases",
-        "Basket Activity Trends",
-        "Basket Size Distribution",
-        "Item Associations",
+    MENU_GROUPS: dict[str, tuple[str, ...]] = {
+        "Overview": ("Dashboard",),
+        "Data Management": (
+            "Import Data",
+            "Purchase Records Management",
+            "Basket Search",
+        ),
+        "Member & Item Analytics": (
+            "Most Active Members",
+            "Member Purchase History",
+            "Item Popularity",
+            "Item Repeat Purchases",
+        ),
+        "Trends & Associations": (
+            "Basket Activity Trends",
+            "Basket Size Distribution",
+            "Item Associations",
+        ),
+    }
+
+    NAV_ITEMS: tuple[str, ...] = tuple(
+        page for pages in MENU_GROUPS.values() for page in pages
+    )
+
+    CONFIDENCE_TOOLTIP = (
+        "Confidence: The percentage of baskets containing the selected item that also "
+        "contain the associated item. "
+        "Formula: Confidence(A -> B) = Count(A, B) / Count(A) * 100%, "
+        "where A = selected item and B = associated item."
     )
 
     def __init__(
@@ -62,6 +79,63 @@ class UserInterface:
         self.default_top_k: int = int(config.get("default_top_k", 10))
 
         self._init_session_state()
+        self._inject_custom_styles()
+
+    def _inject_custom_styles(self) -> None:
+        """Apply cohesive University of Warwick purple styling to cards, headers, and sidebar."""
+        st.markdown(
+            """
+            <style>
+            /* KPI Metric Card Styling */
+            div[data-testid="stMetric"] {
+                background-color: #FAF7FC;
+                border: 1px solid #E6DCEF;
+                border-left: 4px solid #5B2C6F;
+                border-radius: 8px;
+                padding: 12px 16px;
+            }
+            div[data-testid="stMetric"] label {
+                color: #4A235A;
+                font-weight: 600;
+            }
+            /* Subtle section divider spacing */
+            hr {
+                margin-top: 1.1rem;
+                margin-bottom: 1.1rem;
+                border-color: #ECE4F2;
+            }
+            /* Sidebar Brand Header */
+            .sidebar-brand {
+                background: linear-gradient(135deg, #5B2C6F 0%, #7D3C98 100%);
+                color: #FFFFFF;
+                padding: 14px 16px;
+                border-radius: 10px;
+                margin-bottom: 14px;
+            }
+            .sidebar-brand h3 {
+                margin: 0;
+                font-size: 1.05rem;
+                font-weight: 700;
+                color: #FFFFFF;
+            }
+            .sidebar-brand p {
+                margin: 4px 0 0 0;
+                font-size: 0.78rem;
+                color: #F3E8FF;
+            }
+            .menu-group-label {
+                font-size: 0.75rem;
+                font-weight: 700;
+                text-transform: uppercase;
+                letter-spacing: 0.05em;
+                color: #5B2C6F;
+                margin-top: 10px;
+                margin-bottom: 4px;
+            }
+            </style>
+            """,
+            unsafe_allow_html=True,
+        )
 
     def _init_session_state(self) -> None:
         """Initialize Streamlit session state keys used for navigation and workflows."""
@@ -112,7 +186,6 @@ class UserInterface:
         if end_key not in st.session_state:
             st.session_state[end_key] = max_bound
 
-        # Clamp stored dates within current bounds if bounds changed
         if st.session_state[start_key] < min_bound:
             st.session_state[start_key] = min_bound
         if st.session_state[start_key] > max_bound:
@@ -127,7 +200,7 @@ class UserInterface:
                 st.session_state[start_key] = min_bound
                 st.session_state[end_key] = max_bound
 
-        col_all, col_start, col_end = st.columns([1.2, 1.5, 1.5])
+        col_all, col_start, col_end = st.columns([1.1, 1.5, 1.5])
         with col_all:
             st.checkbox(
                 "All Time",
@@ -191,18 +264,38 @@ class UserInterface:
         return df.iloc[start_idx:end_idx].copy(), int(page_num), total_pages
 
     def render_sidebar(self) -> str:
-        """Render flat sidebar navigation and return the selected page name."""
+        """Render Main Menu with grouped navigation buttons in the sidebar."""
         with st.sidebar:
-            st.title("Basket Analytics")
-            st.caption("Navigation")
-            selected = st.radio(
-                "Menu",
-                options=list(self.NAV_ITEMS),
-                index=list(self.NAV_ITEMS).index(st.session_state["active_page"]),
-                label_visibility="collapsed",
+            st.markdown(
+                """
+                <div class="sidebar-brand">
+                    <h3>Supermarket Basket</h3>
+                    <p>Data &amp; AI-Ready Analytics</p>
+                </div>
+                """,
+                unsafe_allow_html=True,
             )
-            st.session_state["active_page"] = selected
-            return selected
+            st.markdown("**Main Menu**")
+
+            current_page = st.session_state["active_page"]
+            for group_name, pages in self.MENU_GROUPS.items():
+                st.markdown(
+                    f'<div class="menu-group-label">{group_name}</div>',
+                    unsafe_allow_html=True,
+                )
+                for page_name in pages:
+                    is_active = current_page == page_name
+                    if st.button(
+                        page_name,
+                        key=f"nav_btn_{page_name}",
+                        type="primary" if is_active else "secondary",
+                        use_container_width=True,
+                    ):
+                        if not is_active:
+                            st.session_state["active_page"] = page_name
+                            st.rerun()
+
+            return str(st.session_state["active_page"])
 
     def render_current_page(self) -> None:
         """Dispatch rendering to the currently active page."""
@@ -237,6 +330,7 @@ class UserInterface:
     def show_dashboard(self) -> None:
         """Render four global KPI cards and the 12-month basket activity chart from fresh SQL reads."""
         st.header("Dashboard")
+        st.caption("Global repository overview and recent 12-month basket activity.")
 
         try:
             kpis = self.analytics.get_dashboard_kpis()
@@ -246,20 +340,33 @@ class UserInterface:
             c3.metric("Unique Items", f"{kpis['unique_items']:,}")
             c4.metric("Total Baskets", f"{kpis['total_baskets']:,}")
 
-            st.subheader("Monthly Basket Activity (Last 12 Active Months)")
+            st.markdown("---")
             monthly_df = self.analytics.get_basket_activity_trends(
                 granularity="monthly",
                 recent_n_months=12,
             )
-            fig = self.visualisation.plot_line_chart(
-                df=monthly_df,
-                x_col="period",
-                y_col="basket_count",
-                title="Monthly Basket Activity (Last 12 Active Months)",
-                x_label="Month",
-                y_label="Number of Baskets",
-            )
-            st.pyplot(fig)
+            chart_col, table_col = st.columns([1.45, 1])
+            with chart_col:
+                fig = self.visualisation.plot_line_chart(
+                    df=monthly_df,
+                    x_col="period",
+                    y_col="basket_count",
+                    title="Monthly Basket Activity (Last 12 Active Months)",
+                    x_label="Month",
+                    y_label="Number of Baskets",
+                )
+                st.pyplot(fig, use_container_width=True)
+            with table_col:
+                st.subheader("Monthly Summary")
+                st.dataframe(
+                    monthly_df,
+                    use_container_width=True,
+                    hide_index=True,
+                    column_config={
+                        "period": st.column_config.TextColumn("Month"),
+                        "basket_count": st.column_config.NumberColumn("Baskets", format="%d"),
+                    },
+                )
         except Exception as exc:
             self.logger.error(f"Dashboard error: {exc}")
             st.error(f"Failed to load dashboard data: {exc}")
@@ -270,6 +377,7 @@ class UserInterface:
     def show_import_data(self) -> None:
         """Render file upload, cleaning, inline Import Preview confirmation card, and transactional import."""
         st.header("Import Data")
+        st.caption("Upload CSV or XLSX transaction files, preview cleaned summaries, and commit atomically.")
 
         if st.session_state["last_import_message"]:
             msg_type, msg_text = st.session_state["last_import_message"]
@@ -378,8 +486,8 @@ class UserInterface:
     def show_purchase_records_management(self) -> None:
         """Render CRUD operations, filtering, pagination, and full filtered CSV export."""
         st.header("Purchase Records Management")
+        st.caption("Create, search, update item descriptions, delete records, and export filtered CSVs.")
 
-        # --- Create Purchase Record ---
         with st.expander("Create Purchase Record", expanded=False):
             with st.form("create_record_form", clear_on_submit=True):
                 c_mem, c_date, c_item = st.columns([1, 1.2, 2])
@@ -508,9 +616,20 @@ class UserInterface:
             )
 
         page_df, _, _ = self._paginate_dataframe(full_df, key_prefix="prm_table")
-        st.dataframe(page_df, use_container_width=True, hide_index=True)
+        st.dataframe(
+            page_df,
+            use_container_width=True,
+            hide_index=True,
+            column_config={
+                "record_id": st.column_config.NumberColumn("Record ID", format="%d"),
+                "basket_id": st.column_config.NumberColumn("Basket ID", format="%d"),
+                "member_id": st.column_config.NumberColumn("Member ID", format="%d"),
+                "purchase_date": st.column_config.TextColumn("Purchase Date"),
+                "item_description": st.column_config.TextColumn("Item Description"),
+                "basket_size": st.column_config.NumberColumn("Basket Size", format="%d"),
+            },
+        )
 
-        # --- Update & Delete Selected Record ---
         if not full_df.empty:
             st.markdown("---")
             st.subheader("Update or Delete a Record")
@@ -527,7 +646,7 @@ class UserInterface:
                         "New Item Description (only item description can be updated)",
                         value=old_item_desc,
                     )
-                    if st.form_submit_button("Update Item Description"):
+                    if st.form_submit_button("Update Item Description", type="primary"):
                         norm_new = self.cleaner.normalize_item_name(updated_item_raw)
                         if not norm_new:
                             st.error("Updated item description cannot be empty.")
@@ -589,6 +708,7 @@ class UserInterface:
     def show_basket_search(self) -> None:
         """Render basket-level search, basket item breakdown, full export, and basket deletion."""
         st.header("Basket Search")
+        st.caption("Inspect shopping baskets, view item breakdowns, or delete an entire basket.")
 
         start_date, end_date = self._render_date_range_filter(
             key_prefix="bs",
@@ -671,7 +791,17 @@ class UserInterface:
             )
 
         page_df, _, _ = self._paginate_dataframe(baskets_df, key_prefix="bs_table")
-        st.dataframe(page_df, use_container_width=True, hide_index=True)
+        st.dataframe(
+            page_df,
+            use_container_width=True,
+            hide_index=True,
+            column_config={
+                "basket_id": st.column_config.NumberColumn("Basket ID", format="%d"),
+                "member_id": st.column_config.NumberColumn("Member ID", format="%d"),
+                "purchase_date": st.column_config.TextColumn("Purchase Date"),
+                "basket_size": st.column_config.NumberColumn("Basket Size", format="%d"),
+            },
+        )
 
         if not baskets_df.empty:
             st.markdown("---")
@@ -683,7 +813,15 @@ class UserInterface:
 
             details = self.repository.get_basket_details(chosen_basket_id)
             details_df = pd.DataFrame(details, columns=["item_description", "item_count"])
-            st.dataframe(details_df, use_container_width=True, hide_index=True)
+            st.dataframe(
+                details_df,
+                use_container_width=True,
+                hide_index=True,
+                column_config={
+                    "item_description": st.column_config.TextColumn("Item Description"),
+                    "item_count": st.column_config.NumberColumn("Item Count", format="%d"),
+                },
+            )
 
             confirm_basket_del = st.checkbox(
                 f"Confirm deletion of entire Basket #{chosen_basket_id} and all its items",
@@ -712,7 +850,7 @@ class UserInterface:
     # 5. Most Active Members
     # ------------------------------------------------------------------
     def show_most_active_members(self) -> None:
-        """Render Top 10 Most Active Members horizontal bar chart within selected date range."""
+        """Render Top 10 Most Active Members horizontal bar chart and summary table."""
         st.header("Most Active Members")
         start_date, end_date = self._render_date_range_filter(
             key_prefix="mam",
@@ -725,24 +863,36 @@ class UserInterface:
                 end_date=end_date,
                 top_k=self.default_top_k,
             )
-            fig = self.visualisation.plot_bar_chart(
-                df=df,
-                x_col="basket_count",
-                y_col="member_id",
-                title="Top 10 Most Active Members",
-                x_label="Basket Count",
-                y_label="Member ID",
-                horizontal=True,
-                annotate_values=True,
-            )
-            st.pyplot(fig)
-            st.dataframe(df, use_container_width=True, hide_index=True)
-            st.download_button(
-                label="Export CSV",
-                data=self.exporter.to_csv_bytes(df),
-                file_name="most_active_members.csv",
-                mime="text/csv",
-            )
+            chart_col, table_col = st.columns([1.35, 1])
+            with chart_col:
+                fig = self.visualisation.plot_bar_chart(
+                    df=df,
+                    x_col="basket_count",
+                    y_col="member_id",
+                    title="Top 10 Most Active Members",
+                    x_label="Basket Count",
+                    y_label="Member ID",
+                    horizontal=True,
+                    annotate_values=True,
+                )
+                st.pyplot(fig, use_container_width=True)
+            with table_col:
+                st.dataframe(
+                    df,
+                    use_container_width=True,
+                    hide_index=True,
+                    column_config={
+                        "member_id": st.column_config.NumberColumn("Member ID", format="%d"),
+                        "basket_count": st.column_config.NumberColumn("Basket Count", format="%d"),
+                        "item_record_count": st.column_config.NumberColumn("Item Records", format="%d"),
+                    },
+                )
+                st.download_button(
+                    label="Export CSV",
+                    data=self.exporter.to_csv_bytes(df),
+                    file_name="most_active_members.csv",
+                    mime="text/csv",
+                )
         except Exception as exc:
             self.logger.error(f"Most active members error: {exc}")
             st.error(f"Failed to load most active members: {exc}")
@@ -784,7 +934,17 @@ class UserInterface:
 
         history_df: pd.DataFrame = data["history_df"]
         page_df, _, _ = self._paginate_dataframe(history_df, key_prefix="mph_table")
-        st.dataframe(page_df, use_container_width=True, hide_index=True)
+        st.dataframe(
+            page_df,
+            use_container_width=True,
+            hide_index=True,
+            column_config={
+                "basket_id": st.column_config.NumberColumn("Basket ID", format="%d"),
+                "purchase_date": st.column_config.TextColumn("Purchase Date"),
+                "basket_size": st.column_config.NumberColumn("Basket Size", format="%d"),
+                "items": st.column_config.TextColumn("Items"),
+            },
+        )
         st.download_button(
             label="Export CSV",
             data=self.exporter.to_csv_bytes(history_df),
@@ -796,14 +956,14 @@ class UserInterface:
     # 7. Item Popularity
     # ------------------------------------------------------------------
     def show_item_popularity(self) -> None:
-        """Render Top/Bottom 10 item popularity horizontal bar chart with frequency metric toggle."""
+        """Render Top/Bottom 10 item popularity horizontal bar chart and data table."""
         st.header("Item Popularity")
         start_date, end_date = self._render_date_range_filter(
             key_prefix="ip",
             default_all_time=True,
         )
 
-        c1, c2, c3 = st.columns([1.2, 1.8, 1.5])
+        c1, c2, c3 = st.columns([1.1, 1.9, 1.5])
         with c1:
             ranking_choice = st.radio(
                 "Ranking",
@@ -839,24 +999,36 @@ class UserInterface:
                 top_k=self.default_top_k,
                 item_keyword=keyword_val,
             )
-            fig = self.visualisation.plot_bar_chart(
-                df=df,
-                x_col=metric_key,
-                y_col="item_description",
-                title=f"{ranking_choice} Items by {metric_choice}",
-                x_label=metric_choice,
-                y_label="Item Description",
-                horizontal=True,
-                annotate_values=True,
-            )
-            st.pyplot(fig)
-            st.dataframe(df, use_container_width=True, hide_index=True)
-            st.download_button(
-                label="Export CSV",
-                data=self.exporter.to_csv_bytes(df),
-                file_name="item_popularity.csv",
-                mime="text/csv",
-            )
+            chart_col, table_col = st.columns([1.35, 1])
+            with chart_col:
+                fig = self.visualisation.plot_bar_chart(
+                    df=df,
+                    x_col=metric_key,
+                    y_col="item_description",
+                    title=f"{ranking_choice} Items by {metric_choice}",
+                    x_label=metric_choice,
+                    y_label="Item Description",
+                    horizontal=True,
+                    annotate_values=True,
+                )
+                st.pyplot(fig, use_container_width=True)
+            with table_col:
+                st.dataframe(
+                    df,
+                    use_container_width=True,
+                    hide_index=True,
+                    column_config={
+                        "item_description": st.column_config.TextColumn("Item Description"),
+                        "basket_frequency": st.column_config.NumberColumn("Basket Freq.", format="%d"),
+                        "item_record_frequency": st.column_config.NumberColumn("Record Freq.", format="%d"),
+                    },
+                )
+                st.download_button(
+                    label="Export CSV",
+                    data=self.exporter.to_csv_bytes(df),
+                    file_name="item_popularity.csv",
+                    mime="text/csv",
+                )
         except Exception as exc:
             self.logger.error(f"Item popularity error: {exc}")
             st.error(f"Failed to load item popularity: {exc}")
@@ -910,9 +1082,26 @@ class UserInterface:
                 min_repeat_rate=float(min_rate_val),
                 min_repeat_count=int(min_count_val),
             )
-            display_df = df[["item_description", "repeat_purchase_rate", "repeat_purchase_count"]].copy()
+            display_df = df[
+                ["item_description", "repeat_purchase_rate", "repeat_purchase_count"]
+            ].copy()
             page_df, _, _ = self._paginate_dataframe(display_df, key_prefix="irp_table")
-            st.dataframe(page_df, use_container_width=True, hide_index=True)
+            st.dataframe(
+                page_df,
+                use_container_width=True,
+                hide_index=True,
+                column_config={
+                    "item_description": st.column_config.TextColumn("Item Description"),
+                    "repeat_purchase_rate": st.column_config.NumberColumn(
+                        "Repeat Purchase Rate (%)",
+                        format="%.2f%%",
+                    ),
+                    "repeat_purchase_count": st.column_config.NumberColumn(
+                        "Repeat Purchase Count",
+                        format="%d",
+                    ),
+                },
+            )
             st.download_button(
                 label="Export CSV",
                 data=self.exporter.to_csv_bytes(display_df),
@@ -927,7 +1116,7 @@ class UserInterface:
     # 9. Basket Activity Trends (Dedicated Page)
     # ------------------------------------------------------------------
     def show_basket_activity_trends(self) -> None:
-        """Render line chart of basket counts over time with Monthly / Daily toggle."""
+        """Render compact line chart of basket counts over time with Monthly / Daily toggle."""
         st.header("Basket Activity Trends")
         start_date, end_date = self._render_date_range_filter(
             key_prefix="bat",
@@ -949,22 +1138,33 @@ class UserInterface:
                 start_date=start_date,
                 end_date=end_date,
             )
-            fig = self.visualisation.plot_line_chart(
-                df=df,
-                x_col="period",
-                y_col="basket_count",
-                title="Basket Activity Over Time",
-                x_label="Date / Month",
-                y_label="Number of Baskets",
-            )
-            st.pyplot(fig)
-            st.dataframe(df, use_container_width=True, hide_index=True)
-            st.download_button(
-                label="Export CSV",
-                data=self.exporter.to_csv_bytes(df),
-                file_name=f"basket_activity_{gran_key}.csv",
-                mime="text/csv",
-            )
+            chart_col, table_col = st.columns([1.45, 1])
+            with chart_col:
+                fig = self.visualisation.plot_line_chart(
+                    df=df,
+                    x_col="period",
+                    y_col="basket_count",
+                    title="Basket Activity Over Time",
+                    x_label="Date / Month",
+                    y_label="Number of Baskets",
+                )
+                st.pyplot(fig, use_container_width=True)
+            with table_col:
+                st.dataframe(
+                    df,
+                    use_container_width=True,
+                    hide_index=True,
+                    column_config={
+                        "period": st.column_config.TextColumn("Period"),
+                        "basket_count": st.column_config.NumberColumn("Number of Baskets", format="%d"),
+                    },
+                )
+                st.download_button(
+                    label="Export CSV",
+                    data=self.exporter.to_csv_bytes(df),
+                    file_name=f"basket_activity_{gran_key}.csv",
+                    mime="text/csv",
+                )
         except Exception as exc:
             self.logger.error(f"Basket activity trends error: {exc}")
             st.error(f"Failed to load basket activity trends: {exc}")
@@ -973,7 +1173,7 @@ class UserInterface:
     # 10. Basket Size Distribution (Dedicated Page)
     # ------------------------------------------------------------------
     def show_basket_size_distribution(self) -> None:
-        """Render discrete histogram of basket sizes with overflow bucket grouping."""
+        """Render compact discrete histogram of basket sizes with overflow bucket grouping."""
         st.header("Basket Size Distribution")
         start_date, end_date = self._render_date_range_filter(
             key_prefix="bsd",
@@ -997,22 +1197,33 @@ class UserInterface:
                 end_date=end_date,
                 bucket_threshold=threshold_val,
             )
-            fig = self.visualisation.plot_histogram(
-                df=df,
-                x_col="size_bucket",
-                y_col="basket_count",
-                title="Basket Size Distribution",
-                x_label="Number of Item Records per Basket",
-                y_label="Number of Baskets",
-            )
-            st.pyplot(fig)
-            st.dataframe(df, use_container_width=True, hide_index=True)
-            st.download_button(
-                label="Export CSV",
-                data=self.exporter.to_csv_bytes(df),
-                file_name="basket_size_distribution.csv",
-                mime="text/csv",
-            )
+            chart_col, table_col = st.columns([1.35, 1])
+            with chart_col:
+                fig = self.visualisation.plot_histogram(
+                    df=df,
+                    x_col="size_bucket",
+                    y_col="basket_count",
+                    title="Basket Size Distribution",
+                    x_label="Number of Item Records per Basket",
+                    y_label="Number of Baskets",
+                )
+                st.pyplot(fig, use_container_width=True)
+            with table_col:
+                st.dataframe(
+                    df,
+                    use_container_width=True,
+                    hide_index=True,
+                    column_config={
+                        "size_bucket": st.column_config.TextColumn("Basket Size"),
+                        "basket_count": st.column_config.NumberColumn("Number of Baskets", format="%d"),
+                    },
+                )
+                st.download_button(
+                    label="Export CSV",
+                    data=self.exporter.to_csv_bytes(df),
+                    file_name="basket_size_distribution.csv",
+                    mime="text/csv",
+                )
         except Exception as exc:
             self.logger.error(f"Basket size distribution error: {exc}")
             st.error(f"Failed to load basket size distribution: {exc}")
@@ -1047,7 +1258,6 @@ class UserInterface:
 
         left_col, right_col = st.columns(2)
 
-        # Left panel: Common Item Combinations
         with left_col:
             st.subheader("Common Item Combinations")
             left_top_k = int(
@@ -1065,7 +1275,19 @@ class UserInterface:
                 end_date=end_date,
                 top_k=left_top_k,
             )
-            st.dataframe(comb_df, use_container_width=True, hide_index=True)
+            st.dataframe(
+                comb_df,
+                use_container_width=True,
+                hide_index=True,
+                column_config={
+                    "item_a": st.column_config.TextColumn("Item A"),
+                    "item_b": st.column_config.TextColumn("Item B"),
+                    "co_occurrence_count": st.column_config.NumberColumn(
+                        "Co-occurrence Count",
+                        format="%d",
+                    ),
+                },
+            )
 
             if not comb_df.empty:
                 pair_labels = [
@@ -1084,12 +1306,12 @@ class UserInterface:
 
                 b_col1, b_col2 = st.columns(2)
                 with b_col1:
-                    if st.button(f"Analyse Item A ({item_a_val})", key="ia_btn_a"):
+                    if st.button(f"Analyse Item A ({item_a_val})", key="ia_btn_a", use_container_width=True):
                         st.session_state["selected_assoc_item"] = item_a_val
                         st.session_state["ia_target_item"] = item_a_val
                         st.rerun()
                 with b_col2:
-                    if st.button(f"Analyse Item B ({item_b_val})", key="ia_btn_b"):
+                    if st.button(f"Analyse Item B ({item_b_val})", key="ia_btn_b", use_container_width=True):
                         st.session_state["selected_assoc_item"] = item_b_val
                         st.session_state["ia_target_item"] = item_b_val
                         st.rerun()
@@ -1102,7 +1324,6 @@ class UserInterface:
                 key="ia_export_left",
             )
 
-        # Right panel: Frequently Bought Together
         with right_col:
             st.subheader("Frequently Bought Together")
             if "ia_target_item" not in st.session_state:
@@ -1132,7 +1353,23 @@ class UserInterface:
                 end_date=end_date,
                 top_k=right_top_k,
             )
-            st.dataframe(rel_df, use_container_width=True, hide_index=True)
+            st.dataframe(
+                rel_df,
+                use_container_width=True,
+                hide_index=True,
+                column_config={
+                    "associated_item": st.column_config.TextColumn("Associated Item"),
+                    "co_occurrence_count": st.column_config.NumberColumn(
+                        "Co-occurrence Count",
+                        format="%d",
+                    ),
+                    "confidence_pct": st.column_config.NumberColumn(
+                        "Confidence (%)",
+                        format="%.2f%%",
+                        help=self.CONFIDENCE_TOOLTIP,
+                    ),
+                },
+            )
 
             st.download_button(
                 label="Export CSV (Associated Items)",
