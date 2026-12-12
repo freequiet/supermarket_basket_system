@@ -1,0 +1,1143 @@
+"""Streamlit user interface rendering all pages and interactive workflows."""
+
+from __future__ import annotations
+
+from datetime import date, datetime
+import math
+from typing import Any
+
+import pandas as pd
+import streamlit as st
+
+from analytics.algorithm_service import AlgorithmService
+from analytics.basket_analytics import BasketAnalytics
+from data.data_cleaner import CleaningResult, DataCleaner
+from data.data_loader import DataLoader
+from database.basket_repository import BasketRepository, DuplicateFileImportError
+from services.activity_logger import ActivityLogger
+from services.report_exporter import ReportExporter
+from services.visualisation_service import VisualisationService
+
+
+class UserInterface:
+    """Renders pages, filters, CRUD controls, charts, and association explorer in Streamlit."""
+
+    NAV_ITEMS: tuple[str, ...] = (
+        "Dashboard",
+        "Import Data",
+        "Purchase Records Management",
+        "Basket Search",
+        "Most Active Members",
+        "Member Purchase History",
+        "Item Popularity",
+        "Item Repeat Purchases",
+        "Basket Activity Trends",
+        "Basket Size Distribution",
+        "Item Associations",
+    )
+
+    def __init__(
+        self,
+        config: dict[str, Any],
+        loader: DataLoader,
+        cleaner: DataCleaner,
+        repository: BasketRepository,
+        analytics: BasketAnalytics,
+        algorithm_service: AlgorithmService,
+        visualisation: VisualisationService,
+        exporter: ReportExporter,
+        logger: ActivityLogger,
+    ) -> None:
+        self.config = config
+        self.loader = loader
+        self.cleaner = cleaner
+        self.repository = repository
+        self.analytics = analytics
+        self.algorithm_service = algorithm_service
+        self.visualisation = visualisation
+        self.exporter = exporter
+        self.logger = logger
+
+        self.page_size: int = int(config.get("page_size", 20))
+        self.default_top_k: int = int(config.get("default_top_k", 10))
+
+        self._init_session_state()
+
+    def _init_session_state(self) -> None:
+        """Initialize Streamlit session state keys used for navigation and workflows."""
+        if "active_page" not in st.session_state:
+            st.session_state["active_page"] = "Dashboard"
+        if "pending_import" not in st.session_state:
+            st.session_state["pending_import"] = None
+        if "last_import_message" not in st.session_state:
+            st.session_state["last_import_message"] = None
+        if "selected_assoc_item" not in st.session_state:
+            st.session_state["selected_assoc_item"] = None
+
+    def _mark_data_changed(self, reason: str) -> None:
+        """Invalidate in-memory graph and clear cached analytics/data state after DB writes."""
+        self.algorithm_service.mark_dirty(reason=reason)
+        st.cache_data.clear()
+
+    def _parse_iso_date(self, iso_str: str | None, fallback: date) -> date:
+        """Convert YYYY-MM-DD string to a Python date object."""
+        if not iso_str:
+            return fallback
+        try:
+            return datetime.strptime(iso_str, "%Y-%m-%d").date()
+        except ValueError:
+            return fallback
+
+    def _render_date_range_filter(
+        self,
+        key_prefix: str,
+        default_all_time: bool = True,
+    ) -> tuple[str | None, str | None]:
+        """Render unified All Time + Start/End Date filter; All Time maps to dataset min-max dates."""
+        min_str, max_str = self.analytics.get_date_bounds()
+        today = date.today()
+        min_bound = self._parse_iso_date(min_str, today)
+        max_bound = self._parse_iso_date(max_str, today)
+        if min_bound > max_bound:
+            min_bound, max_bound = max_bound, min_bound
+
+        all_time_key = f"{key_prefix}_all_time"
+        start_key = f"{key_prefix}_start_date"
+        end_key = f"{key_prefix}_end_date"
+
+        if all_time_key not in st.session_state:
+            st.session_state[all_time_key] = default_all_time
+        if start_key not in st.session_state:
+            st.session_state[start_key] = min_bound
+        if end_key not in st.session_state:
+            st.session_state[end_key] = max_bound
+
+        # Clamp stored dates within current bounds if bounds changed
+        if st.session_state[start_key] < min_bound:
+            st.session_state[start_key] = min_bound
+        if st.session_state[start_key] > max_bound:
+            st.session_state[start_key] = max_bound
+        if st.session_state[end_key] < min_bound:
+            st.session_state[end_key] = min_bound
+        if st.session_state[end_key] > max_bound:
+            st.session_state[end_key] = max_bound
+
+        def _on_all_time_toggle() -> None:
+            if st.session_state[all_time_key]:
+                st.session_state[start_key] = min_bound
+                st.session_state[end_key] = max_bound
+
+        col_all, col_start, col_end = st.columns([1.2, 1.5, 1.5])
+        with col_all:
+            st.checkbox(
+                "All Time",
+                key=all_time_key,
+                on_change=_on_all_time_toggle,
+                help="Automatically sets Start Date and End Date to the earliest and latest dates in the dataset.",
+            )
+        with col_start:
+            start_val = st.date_input(
+                "Start Date",
+                min_value=min_bound,
+                max_value=max_bound,
+                key=start_key,
+            )
+        with col_end:
+            end_val = st.date_input(
+                "End Date",
+                min_value=min_bound,
+                max_value=max_bound,
+                key=end_key,
+            )
+
+        if min_str is None or max_str is None:
+            return None, None
+
+        if st.session_state[all_time_key]:
+            return min_bound.strftime("%Y-%m-%d"), max_bound.strftime("%Y-%m-%d")
+
+        if start_val > end_val:
+            st.warning("Start Date is later than End Date; swapping dates for query.")
+            start_val, end_val = end_val, start_val
+
+        return start_val.strftime("%Y-%m-%d"), end_val.strftime("%Y-%m-%d")
+
+    def _paginate_dataframe(
+        self,
+        df: pd.DataFrame,
+        key_prefix: str,
+    ) -> tuple[pd.DataFrame, int, int]:
+        """Slice DataFrame according to configured page_size and return (page_df, page_num, total_pages)."""
+        if df.empty:
+            return df, 1, 1
+
+        total_rows = len(df)
+        total_pages = max(1, math.ceil(total_rows / self.page_size))
+        page_key = f"{key_prefix}_page"
+        if page_key not in st.session_state:
+            st.session_state[page_key] = 1
+        if st.session_state[page_key] > total_pages:
+            st.session_state[page_key] = total_pages
+
+        page_num = st.number_input(
+            f"Page (1 - {total_pages}, {self.page_size} rows per page)",
+            min_value=1,
+            max_value=total_pages,
+            step=1,
+            key=page_key,
+        )
+        start_idx = (int(page_num) - 1) * self.page_size
+        end_idx = start_idx + self.page_size
+        return df.iloc[start_idx:end_idx].copy(), int(page_num), total_pages
+
+    def render_sidebar(self) -> str:
+        """Render flat sidebar navigation and return the selected page name."""
+        with st.sidebar:
+            st.title("Basket Analytics")
+            st.caption("Navigation")
+            selected = st.radio(
+                "Menu",
+                options=list(self.NAV_ITEMS),
+                index=list(self.NAV_ITEMS).index(st.session_state["active_page"]),
+                label_visibility="collapsed",
+            )
+            st.session_state["active_page"] = selected
+            return selected
+
+    def render_current_page(self) -> None:
+        """Dispatch rendering to the currently active page."""
+        page = self.render_sidebar()
+
+        if page == "Dashboard":
+            self.show_dashboard()
+        elif page == "Import Data":
+            self.show_import_data()
+        elif page == "Purchase Records Management":
+            self.show_purchase_records_management()
+        elif page == "Basket Search":
+            self.show_basket_search()
+        elif page == "Most Active Members":
+            self.show_most_active_members()
+        elif page == "Member Purchase History":
+            self.show_member_purchase_history()
+        elif page == "Item Popularity":
+            self.show_item_popularity()
+        elif page == "Item Repeat Purchases":
+            self.show_item_repeat_purchases()
+        elif page == "Basket Activity Trends":
+            self.show_basket_activity_trends()
+        elif page == "Basket Size Distribution":
+            self.show_basket_size_distribution()
+        elif page == "Item Associations":
+            self.show_item_associations()
+
+    # ------------------------------------------------------------------
+    # 1. Dashboard
+    # ------------------------------------------------------------------
+    def show_dashboard(self) -> None:
+        """Render four global KPI cards and the 12-month basket activity chart from fresh SQL reads."""
+        st.header("Dashboard")
+
+        try:
+            kpis = self.analytics.get_dashboard_kpis()
+            c1, c2, c3, c4 = st.columns(4)
+            c1.metric("Total Records", f"{kpis['total_records']:,}")
+            c2.metric("Unique Members", f"{kpis['unique_members']:,}")
+            c3.metric("Unique Items", f"{kpis['unique_items']:,}")
+            c4.metric("Total Baskets", f"{kpis['total_baskets']:,}")
+
+            st.subheader("Monthly Basket Activity (Last 12 Active Months)")
+            monthly_df = self.analytics.get_basket_activity_trends(
+                granularity="monthly",
+                recent_n_months=12,
+            )
+            fig = self.visualisation.plot_line_chart(
+                df=monthly_df,
+                x_col="period",
+                y_col="basket_count",
+                title="Monthly Basket Activity (Last 12 Active Months)",
+                x_label="Month",
+                y_label="Number of Baskets",
+            )
+            st.pyplot(fig)
+        except Exception as exc:
+            self.logger.error(f"Dashboard error: {exc}")
+            st.error(f"Failed to load dashboard data: {exc}")
+
+    # ------------------------------------------------------------------
+    # 2. Import Data (with inline Import Preview card)
+    # ------------------------------------------------------------------
+    def show_import_data(self) -> None:
+        """Render file upload, cleaning, inline Import Preview confirmation card, and transactional import."""
+        st.header("Import Data")
+
+        if st.session_state["last_import_message"]:
+            msg_type, msg_text = st.session_state["last_import_message"]
+            if msg_type == "success":
+                st.success(msg_text)
+            elif msg_type == "warning":
+                st.warning(msg_text)
+            else:
+                st.error(msg_text)
+
+        uploaded_file = st.file_uploader(
+            "Select a CSV or XLSX transaction file",
+            type=["csv", "xlsx"],
+            accept_multiple_files=False,
+        )
+
+        if uploaded_file is not None:
+            if st.button("Load & Clean Data", type="primary"):
+                try:
+                    raw_df, file_hash = self.loader.load_from_source(
+                        uploaded_file,
+                        file_name=uploaded_file.name,
+                    )
+                    cleaning_result: CleaningResult = self.cleaner.clean(raw_df)
+                    st.session_state["pending_import"] = {
+                        "file_name": uploaded_file.name,
+                        "file_hash": file_hash,
+                        "cleaning_result": cleaning_result,
+                    }
+                    st.session_state["last_import_message"] = None
+                    st.rerun()
+                except Exception as exc:
+                    self.logger.log_import_failure(uploaded_file.name, str(exc))
+                    st.session_state["pending_import"] = None
+                    st.error(f"Import failed during loading/cleaning: {exc}")
+
+        pending = st.session_state.get("pending_import")
+        if pending is not None:
+            result: CleaningResult = pending["cleaning_result"]
+            file_name: str = pending["file_name"]
+            file_hash: str = pending["file_hash"]
+
+            st.markdown("---")
+            with st.container(border=True):
+                st.subheader("Import Preview")
+                st.caption(f"Source file: `{file_name}` | SHA-256: `{file_hash[:16]}...`")
+
+                m1, m2, m3 = st.columns(3)
+                m1.metric("Total Records", f"{result.total_records:,}")
+                m2.metric("Invalid Records Removed", f"{result.invalid_records_removed:,}")
+                m3.metric("Valid Item Records", f"{result.valid_item_records:,}")
+
+                m4, m5, m6 = st.columns(3)
+                m4.metric("Unique Members", f"{result.unique_members:,}")
+                m5.metric("Total Baskets", f"{result.total_baskets:,}")
+                m6.metric("Duplicate Records Detected", f"{result.duplicate_records_detected:,}")
+
+                st.caption("Cleaned Records Sample (Top 20)")
+                st.dataframe(result.cleaned_df.head(20), use_container_width=True, hide_index=True)
+
+                btn_confirm, btn_cancel = st.columns(2)
+                with btn_confirm:
+                    if st.button("Confirm & Import", type="primary", use_container_width=True):
+                        try:
+                            import_stats = self.repository.import_cleaned_records(
+                                cleaned_df=result.cleaned_df,
+                                file_name=file_name,
+                                file_hash=file_hash,
+                            )
+                            self.logger.log_import_success(
+                                file_name=file_name,
+                                imported_records=import_stats["imported_records"],
+                            )
+                            self._mark_data_changed(f"Imported file {file_name}")
+                            st.session_state["pending_import"] = None
+                            st.session_state["last_import_message"] = (
+                                "success",
+                                f"Imported {import_stats['imported_records']:,} records across "
+                                f"{import_stats['new_baskets_created']:,} new baskets from '{file_name}'.",
+                            )
+                            st.rerun()
+                        except DuplicateFileImportError as dup_exc:
+                            self.logger.log_import_failure(file_name, str(dup_exc))
+                            st.session_state["last_import_message"] = ("warning", str(dup_exc))
+                            st.rerun()
+                        except Exception as db_exc:
+                            self.logger.log_import_failure(file_name, str(db_exc))
+                            st.session_state["last_import_message"] = (
+                                "error",
+                                f"Database import failed: {db_exc}",
+                            )
+                            st.rerun()
+
+                with btn_cancel:
+                    if st.button("Cancel", use_container_width=True):
+                        st.session_state["pending_import"] = None
+                        st.session_state["last_import_message"] = (
+                            "warning",
+                            f"Import cancelled for '{file_name}'.",
+                        )
+                        st.rerun()
+
+    # ------------------------------------------------------------------
+    # 3. Purchase Records Management (CRUD + Full Export)
+    # ------------------------------------------------------------------
+    def show_purchase_records_management(self) -> None:
+        """Render CRUD operations, filtering, pagination, and full filtered CSV export."""
+        st.header("Purchase Records Management")
+
+        # --- Create Purchase Record ---
+        with st.expander("Create Purchase Record", expanded=False):
+            with st.form("create_record_form", clear_on_submit=True):
+                c_mem, c_date, c_item = st.columns([1, 1.2, 2])
+                with c_mem:
+                    new_member_raw = st.text_input("Member ID (integer)")
+                with c_date:
+                    new_purchase_date = st.date_input("Purchase Date", value=date.today())
+                with c_item:
+                    new_item_raw = st.text_input("Item Description")
+
+                submitted_create = st.form_submit_button("Add Record", type="primary")
+                if submitted_create:
+                    mem_val = self.cleaner.parse_member_id(new_member_raw)
+                    norm_item = self.cleaner.normalize_item_name(new_item_raw)
+                    if mem_val is None:
+                        st.error("Invalid Member ID. Please enter a positive integer.")
+                    elif not norm_item:
+                        st.error("Item Description cannot be empty.")
+                    else:
+                        try:
+                            created = self.repository.create_record(
+                                member_id=mem_val,
+                                purchase_date=new_purchase_date.strftime("%Y-%m-%d"),
+                                item_description=norm_item,
+                            )
+                            self.logger.log_record_created(
+                                record_id=created["record_id"],
+                                basket_id=created["basket_id"],
+                            )
+                            self._mark_data_changed(f"Created record_id={created['record_id']}")
+                            st.success(
+                                f"Created record #{created['record_id']} in Basket #{created['basket_id']}."
+                            )
+                            st.rerun()
+                        except Exception as exc:
+                            self.logger.error(f"Create record error: {exc}")
+                            st.error(f"Failed to create record: {exc}")
+
+        st.markdown("---")
+        st.subheader("Search & Filter Purchase Records")
+
+        start_date, end_date = self._render_date_range_filter(
+            key_prefix="prm",
+            default_all_time=True,
+        )
+
+        f1, f2, f3, f4 = st.columns([1.2, 1.5, 1, 1])
+        with f1:
+            member_filter_raw = st.text_input("Member ID (Exact)", key="prm_member_id")
+        with f2:
+            keyword_filter = st.text_input("Item Keyword", key="prm_item_keyword")
+        with f3:
+            min_size_val = st.number_input(
+                "Minimum Basket Size",
+                min_value=0,
+                step=1,
+                value=0,
+                key="prm_min_size",
+                help="Set to 0 for no minimum bound.",
+            )
+        with f4:
+            max_size_val = st.number_input(
+                "Maximum Basket Size",
+                min_value=0,
+                step=1,
+                value=0,
+                key="prm_max_size",
+                help="Set to 0 for no maximum bound.",
+            )
+
+        member_id_param: int | None = None
+        if member_filter_raw.strip():
+            parsed_m = self.cleaner.parse_member_id(member_filter_raw)
+            if parsed_m is None:
+                st.error("Member ID filter must be a valid integer.")
+                return
+            member_id_param = parsed_m
+
+        min_size_param = int(min_size_val) if int(min_size_val) > 0 else None
+        max_size_param = int(max_size_val) if int(max_size_val) > 0 else None
+
+        if (
+            min_size_param is not None
+            and max_size_param is not None
+            and min_size_param > max_size_param
+        ):
+            st.warning("Minimum Basket Size is greater than Maximum Basket Size.")
+
+        try:
+            records = self.repository.search_records(
+                member_id=member_id_param,
+                item_keyword=keyword_filter,
+                start_date=start_date,
+                end_date=end_date,
+                min_basket_size=min_size_param,
+                max_basket_size=max_size_param,
+            )
+        except Exception as exc:
+            self.logger.error(f"Search records error: {exc}")
+            st.error(f"Failed to query purchase records: {exc}")
+            return
+
+        full_df = pd.DataFrame(
+            records,
+            columns=[
+                "record_id",
+                "basket_id",
+                "member_id",
+                "purchase_date",
+                "item_description",
+                "basket_size",
+            ],
+        )
+
+        top_bar_left, top_bar_right = st.columns([3, 1])
+        with top_bar_left:
+            st.write(f"Matching records: **{len(full_df):,}**")
+        with top_bar_right:
+            csv_bytes = self.exporter.to_csv_bytes(full_df)
+            st.download_button(
+                label="Export CSV (All Matching)",
+                data=csv_bytes,
+                file_name="filtered_purchase_records.csv",
+                mime="text/csv",
+                use_container_width=True,
+            )
+
+        page_df, _, _ = self._paginate_dataframe(full_df, key_prefix="prm_table")
+        st.dataframe(page_df, use_container_width=True, hide_index=True)
+
+        # --- Update & Delete Selected Record ---
+        if not full_df.empty:
+            st.markdown("---")
+            st.subheader("Update or Delete a Record")
+            record_ids = full_df["record_id"].astype(int).tolist()
+            selected_rec_id = st.selectbox("Select Record ID", options=record_ids, key="prm_select_id")
+            current_row = full_df[full_df["record_id"] == selected_rec_id].iloc[0]
+            old_item_desc = str(current_row["item_description"])
+            current_basket_id = int(current_row["basket_id"])
+
+            u_col, d_col = st.columns([2, 1])
+            with u_col:
+                with st.form("update_record_form"):
+                    updated_item_raw = st.text_input(
+                        "New Item Description (only item description can be updated)",
+                        value=old_item_desc,
+                    )
+                    if st.form_submit_button("Update Item Description"):
+                        norm_new = self.cleaner.normalize_item_name(updated_item_raw)
+                        if not norm_new:
+                            st.error("Updated item description cannot be empty.")
+                        else:
+                            try:
+                                ok = self.repository.update_record_item(
+                                    record_id=int(selected_rec_id),
+                                    new_item_description=norm_new,
+                                )
+                                if ok:
+                                    self.logger.log_record_updated(
+                                        record_id=int(selected_rec_id),
+                                        old_item=old_item_desc,
+                                        new_item=norm_new,
+                                    )
+                                    self._mark_data_changed(
+                                        f"Updated record_id={selected_rec_id}"
+                                    )
+                                    st.success(f"Updated Record #{selected_rec_id} to '{norm_new}'.")
+                                    st.rerun()
+                                else:
+                                    st.warning(f"Record #{selected_rec_id} not found.")
+                            except Exception as exc:
+                                self.logger.error(f"Update record error: {exc}")
+                                st.error(f"Update failed: {exc}")
+
+            with d_col:
+                st.write(f"Target Basket ID: `#{current_basket_id}`")
+                confirm_del = st.checkbox(
+                    "Confirm deletion of this record",
+                    key="prm_confirm_delete",
+                )
+                if st.button("Delete Record", type="secondary", disabled=not confirm_del):
+                    try:
+                        del_res = self.repository.delete_record(int(selected_rec_id))
+                        if del_res["deleted"]:
+                            self.logger.log_record_deleted(
+                                record_id=int(selected_rec_id),
+                                basket_id=int(del_res["basket_id"]),
+                                basket_deleted=bool(del_res["basket_deleted"]),
+                            )
+                            self._mark_data_changed(f"Deleted record_id={selected_rec_id}")
+                            extra = (
+                                " Empty parent basket was also removed."
+                                if del_res["basket_deleted"]
+                                else ""
+                            )
+                            st.success(f"Deleted Record #{selected_rec_id}.{extra}")
+                            st.rerun()
+                        else:
+                            st.warning(f"Record #{selected_rec_id} not found.")
+                    except Exception as exc:
+                        self.logger.error(f"Delete record error: {exc}")
+                        st.error(f"Delete failed: {exc}")
+
+    # ------------------------------------------------------------------
+    # 4. Basket Search & Basket Details + Delete Entire Basket
+    # ------------------------------------------------------------------
+    def show_basket_search(self) -> None:
+        """Render basket-level search, basket item breakdown, full export, and basket deletion."""
+        st.header("Basket Search")
+
+        start_date, end_date = self._render_date_range_filter(
+            key_prefix="bs",
+            default_all_time=True,
+        )
+
+        c1, c2, c3, c4, c5 = st.columns([1, 1, 1, 1, 1.5])
+        with c1:
+            basket_id_raw = st.text_input("Basket ID", key="bs_basket_id")
+        with c2:
+            member_id_raw = st.text_input("Member ID", key="bs_member_id")
+        with c3:
+            min_size_val = st.number_input(
+                "Minimum Basket Size",
+                min_value=0,
+                step=1,
+                value=0,
+                key="bs_min_size",
+            )
+        with c4:
+            max_size_val = st.number_input(
+                "Maximum Basket Size",
+                min_value=0,
+                step=1,
+                value=0,
+                key="bs_max_size",
+            )
+        with c5:
+            item_keyword_raw = st.text_input("Item Keyword", key="bs_item_keyword")
+
+        basket_id_param: int | None = None
+        if basket_id_raw.strip():
+            parsed_b = self.cleaner.parse_member_id(basket_id_raw)
+            if parsed_b is None:
+                st.error("Basket ID must be a valid integer.")
+                return
+            basket_id_param = parsed_b
+
+        member_id_param: int | None = None
+        if member_id_raw.strip():
+            parsed_m = self.cleaner.parse_member_id(member_id_raw)
+            if parsed_m is None:
+                st.error("Member ID must be a valid integer.")
+                return
+            member_id_param = parsed_m
+
+        min_size_param = int(min_size_val) if int(min_size_val) > 0 else None
+        max_size_param = int(max_size_val) if int(max_size_val) > 0 else None
+
+        try:
+            baskets = self.repository.search_baskets(
+                basket_id=basket_id_param,
+                member_id=member_id_param,
+                start_date=start_date,
+                end_date=end_date,
+                min_basket_size=min_size_param,
+                max_basket_size=max_size_param,
+                item_keyword=item_keyword_raw,
+            )
+        except Exception as exc:
+            self.logger.error(f"Basket search error: {exc}")
+            st.error(f"Failed to search baskets: {exc}")
+            return
+
+        baskets_df = pd.DataFrame(
+            baskets,
+            columns=["basket_id", "member_id", "purchase_date", "basket_size"],
+        )
+
+        left_info, right_exp = st.columns([3, 1])
+        with left_info:
+            st.write(f"Matching baskets: **{len(baskets_df):,}**")
+        with right_exp:
+            st.download_button(
+                label="Export CSV (All Matching)",
+                data=self.exporter.to_csv_bytes(baskets_df),
+                file_name="filtered_baskets.csv",
+                mime="text/csv",
+                use_container_width=True,
+            )
+
+        page_df, _, _ = self._paginate_dataframe(baskets_df, key_prefix="bs_table")
+        st.dataframe(page_df, use_container_width=True, hide_index=True)
+
+        if not baskets_df.empty:
+            st.markdown("---")
+            st.subheader("Basket Details & Basket Deletion")
+            basket_ids = baskets_df["basket_id"].astype(int).tolist()
+            chosen_basket_id = int(
+                st.selectbox("Select a Basket ID to view item details", options=basket_ids, key="bs_detail_id")
+            )
+
+            details = self.repository.get_basket_details(chosen_basket_id)
+            details_df = pd.DataFrame(details, columns=["item_description", "item_count"])
+            st.dataframe(details_df, use_container_width=True, hide_index=True)
+
+            confirm_basket_del = st.checkbox(
+                f"Confirm deletion of entire Basket #{chosen_basket_id} and all its items",
+                key="bs_confirm_delete",
+            )
+            if st.button("Delete Entire Basket", disabled=not confirm_basket_del):
+                try:
+                    del_res = self.repository.delete_basket(chosen_basket_id)
+                    if del_res["deleted"]:
+                        self.logger.log_basket_deleted(
+                            basket_id=chosen_basket_id,
+                            records_deleted=int(del_res["records_deleted"]),
+                        )
+                        self._mark_data_changed(f"Deleted basket_id={chosen_basket_id}")
+                        st.success(
+                            f"Deleted Basket #{chosen_basket_id} ({del_res['records_deleted']} records removed)."
+                        )
+                        st.rerun()
+                    else:
+                        st.warning(f"Basket #{chosen_basket_id} not found.")
+                except Exception as exc:
+                    self.logger.error(f"Delete basket error: {exc}")
+                    st.error(f"Failed to delete basket: {exc}")
+
+    # ------------------------------------------------------------------
+    # 5. Most Active Members
+    # ------------------------------------------------------------------
+    def show_most_active_members(self) -> None:
+        """Render Top 10 Most Active Members horizontal bar chart within selected date range."""
+        st.header("Most Active Members")
+        start_date, end_date = self._render_date_range_filter(
+            key_prefix="mam",
+            default_all_time=True,
+        )
+
+        try:
+            df = self.analytics.get_most_active_members(
+                start_date=start_date,
+                end_date=end_date,
+                top_k=self.default_top_k,
+            )
+            fig = self.visualisation.plot_bar_chart(
+                df=df,
+                x_col="basket_count",
+                y_col="member_id",
+                title="Top 10 Most Active Members",
+                x_label="Basket Count",
+                y_label="Member ID",
+                horizontal=True,
+                annotate_values=True,
+            )
+            st.pyplot(fig)
+            st.dataframe(df, use_container_width=True, hide_index=True)
+            st.download_button(
+                label="Export CSV",
+                data=self.exporter.to_csv_bytes(df),
+                file_name="most_active_members.csv",
+                mime="text/csv",
+            )
+        except Exception as exc:
+            self.logger.error(f"Most active members error: {exc}")
+            st.error(f"Failed to load most active members: {exc}")
+
+    # ------------------------------------------------------------------
+    # 6. Member Purchase History (Independent of top time filter)
+    # ------------------------------------------------------------------
+    def show_member_purchase_history(self) -> None:
+        """Render exact Member ID lookup with full-history metrics and basket summary table."""
+        st.header("Member Purchase History")
+        st.caption("Displays full purchase history for the specified member regardless of date filters.")
+
+        member_query_raw = st.text_input("Member ID (Exact Search)", key="mph_member_id")
+        if not member_query_raw.strip():
+            st.info("Enter a Member ID above to view purchase history.")
+            return
+
+        parsed_member = self.cleaner.parse_member_id(member_query_raw)
+        if parsed_member is None:
+            st.warning("Member not found.")
+            return
+
+        try:
+            data = self.analytics.get_member_purchase_history(parsed_member)
+        except Exception as exc:
+            self.logger.error(f"Member purchase history error: {exc}")
+            st.error(f"Failed to retrieve member purchase history: {exc}")
+            return
+
+        if data is None:
+            st.warning("Member not found.")
+            return
+
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("Total Baskets", f"{data['total_baskets']:,}")
+        m2.metric("Total Item Records", f"{data['total_item_records']:,}")
+        m3.metric("First Purchase Date", str(data["first_purchase_date"]))
+        m4.metric("Last Purchase Date", str(data["last_purchase_date"]))
+
+        history_df: pd.DataFrame = data["history_df"]
+        page_df, _, _ = self._paginate_dataframe(history_df, key_prefix="mph_table")
+        st.dataframe(page_df, use_container_width=True, hide_index=True)
+        st.download_button(
+            label="Export CSV",
+            data=self.exporter.to_csv_bytes(history_df),
+            file_name=f"member_{parsed_member}_history.csv",
+            mime="text/csv",
+        )
+
+    # ------------------------------------------------------------------
+    # 7. Item Popularity
+    # ------------------------------------------------------------------
+    def show_item_popularity(self) -> None:
+        """Render Top/Bottom 10 item popularity horizontal bar chart with frequency metric toggle."""
+        st.header("Item Popularity")
+        start_date, end_date = self._render_date_range_filter(
+            key_prefix="ip",
+            default_all_time=True,
+        )
+
+        c1, c2, c3 = st.columns([1.2, 1.8, 1.5])
+        with c1:
+            ranking_choice = st.radio(
+                "Ranking",
+                options=["Top 10", "Bottom 10"],
+                horizontal=True,
+                key="ip_ranking",
+            )
+        with c2:
+            metric_choice = st.radio(
+                "Frequency Metric",
+                options=["Basket Frequency", "Item Record Frequency"],
+                horizontal=True,
+                key="ip_metric",
+            )
+            st.caption(
+                "Basket Frequency: distinct baskets containing the item. "
+                "Item Record Frequency: total records for the item."
+            )
+        with c3:
+            keyword_val = st.text_input("Item Keyword (Optional)", key="ip_keyword")
+
+        metric_key = (
+            "basket_frequency" if metric_choice == "Basket Frequency" else "item_record_frequency"
+        )
+        ranking_key = "top" if ranking_choice == "Top 10" else "bottom"
+
+        try:
+            df = self.analytics.get_item_popularity(
+                start_date=start_date,
+                end_date=end_date,
+                metric=metric_key,
+                ranking=ranking_key,
+                top_k=self.default_top_k,
+                item_keyword=keyword_val,
+            )
+            fig = self.visualisation.plot_bar_chart(
+                df=df,
+                x_col=metric_key,
+                y_col="item_description",
+                title=f"{ranking_choice} Items by {metric_choice}",
+                x_label=metric_choice,
+                y_label="Item Description",
+                horizontal=True,
+                annotate_values=True,
+            )
+            st.pyplot(fig)
+            st.dataframe(df, use_container_width=True, hide_index=True)
+            st.download_button(
+                label="Export CSV",
+                data=self.exporter.to_csv_bytes(df),
+                file_name="item_popularity.csv",
+                mime="text/csv",
+            )
+        except Exception as exc:
+            self.logger.error(f"Item popularity error: {exc}")
+            st.error(f"Failed to load item popularity: {exc}")
+
+    # ------------------------------------------------------------------
+    # 8. Item Repeat Purchases
+    # ------------------------------------------------------------------
+    def show_item_repeat_purchases(self) -> None:
+        """Render sortable and paginated member-level item repeat purchase table with >= thresholds."""
+        st.header("Item Repeat Purchases")
+        start_date, end_date = self._render_date_range_filter(
+            key_prefix="irp",
+            default_all_time=True,
+        )
+
+        f1, f2, f3, f4 = st.columns([1.5, 1.2, 1.2, 0.8])
+        with f1:
+            keyword_val = st.text_input("Item Keyword", key="irp_keyword")
+        with f2:
+            min_rate_val = st.number_input(
+                "Minimum Repeat Purchase Rate (%)",
+                min_value=0.0,
+                max_value=100.0,
+                step=1.0,
+                value=0.0,
+                key="irp_min_rate",
+            )
+        with f3:
+            min_count_val = st.number_input(
+                "Minimum Repeat Purchase Count",
+                min_value=0,
+                step=1,
+                value=0,
+                key="irp_min_count",
+            )
+        with f4:
+            st.write("")
+            st.write("")
+            if st.button("Reset", key="irp_reset"):
+                st.session_state["irp_keyword"] = ""
+                st.session_state["irp_min_rate"] = 0.0
+                st.session_state["irp_min_count"] = 0
+                st.session_state["irp_all_time"] = True
+                st.rerun()
+
+        try:
+            df = self.analytics.get_item_repeat_purchases(
+                start_date=start_date,
+                end_date=end_date,
+                item_keyword=keyword_val,
+                min_repeat_rate=float(min_rate_val),
+                min_repeat_count=int(min_count_val),
+            )
+            display_df = df[["item_description", "repeat_purchase_rate", "repeat_purchase_count"]].copy()
+            page_df, _, _ = self._paginate_dataframe(display_df, key_prefix="irp_table")
+            st.dataframe(page_df, use_container_width=True, hide_index=True)
+            st.download_button(
+                label="Export CSV",
+                data=self.exporter.to_csv_bytes(display_df),
+                file_name="item_repeat_purchases.csv",
+                mime="text/csv",
+            )
+        except Exception as exc:
+            self.logger.error(f"Item repeat purchases error: {exc}")
+            st.error(f"Failed to load repeat purchase metrics: {exc}")
+
+    # ------------------------------------------------------------------
+    # 9. Basket Activity Trends (Dedicated Page)
+    # ------------------------------------------------------------------
+    def show_basket_activity_trends(self) -> None:
+        """Render line chart of basket counts over time with Monthly / Daily toggle."""
+        st.header("Basket Activity Trends")
+        start_date, end_date = self._render_date_range_filter(
+            key_prefix="bat",
+            default_all_time=True,
+        )
+
+        granularity_choice = st.radio(
+            "Time Granularity",
+            options=["Monthly", "Daily"],
+            index=0,
+            horizontal=True,
+            key="bat_granularity",
+        )
+        gran_key = "monthly" if granularity_choice == "Monthly" else "daily"
+
+        try:
+            df = self.analytics.get_basket_activity_trends(
+                granularity=gran_key,
+                start_date=start_date,
+                end_date=end_date,
+            )
+            fig = self.visualisation.plot_line_chart(
+                df=df,
+                x_col="period",
+                y_col="basket_count",
+                title="Basket Activity Over Time",
+                x_label="Date / Month",
+                y_label="Number of Baskets",
+            )
+            st.pyplot(fig)
+            st.dataframe(df, use_container_width=True, hide_index=True)
+            st.download_button(
+                label="Export CSV",
+                data=self.exporter.to_csv_bytes(df),
+                file_name=f"basket_activity_{gran_key}.csv",
+                mime="text/csv",
+            )
+        except Exception as exc:
+            self.logger.error(f"Basket activity trends error: {exc}")
+            st.error(f"Failed to load basket activity trends: {exc}")
+
+    # ------------------------------------------------------------------
+    # 10. Basket Size Distribution (Dedicated Page)
+    # ------------------------------------------------------------------
+    def show_basket_size_distribution(self) -> None:
+        """Render discrete histogram of basket sizes with overflow bucket grouping."""
+        st.header("Basket Size Distribution")
+        start_date, end_date = self._render_date_range_filter(
+            key_prefix="bsd",
+            default_all_time=True,
+        )
+
+        threshold_val = int(
+            st.number_input(
+                "Group Basket Sizes >= Threshold Into One Bucket",
+                min_value=2,
+                max_value=50,
+                step=1,
+                value=6,
+                key="bsd_threshold",
+            )
+        )
+
+        try:
+            df = self.analytics.get_basket_size_distribution(
+                start_date=start_date,
+                end_date=end_date,
+                bucket_threshold=threshold_val,
+            )
+            fig = self.visualisation.plot_histogram(
+                df=df,
+                x_col="size_bucket",
+                y_col="basket_count",
+                title="Basket Size Distribution",
+                x_label="Number of Item Records per Basket",
+                y_label="Number of Baskets",
+            )
+            st.pyplot(fig)
+            st.dataframe(df, use_container_width=True, hide_index=True)
+            st.download_button(
+                label="Export CSV",
+                data=self.exporter.to_csv_bytes(df),
+                file_name="basket_size_distribution.csv",
+                mime="text/csv",
+            )
+        except Exception as exc:
+            self.logger.error(f"Basket size distribution error: {exc}")
+            st.error(f"Failed to load basket size distribution: {exc}")
+
+    # ------------------------------------------------------------------
+    # 11. Item Associations (Shared Date Range + Left/Right Linked View)
+    # ------------------------------------------------------------------
+    def show_item_associations(self) -> None:
+        """Render shared date filter, Common Item Combinations on left, and Frequently Bought Together on right."""
+        st.header("Item Associations")
+        start_date, end_date = self._render_date_range_filter(
+            key_prefix="ia",
+            default_all_time=True,
+        )
+
+        try:
+            available_items = self.algorithm_service.get_available_items(
+                start_date=start_date,
+                end_date=end_date,
+            )
+        except Exception as exc:
+            self.logger.error(f"Item associations graph build error: {exc}")
+            st.error(f"Failed to build item co-occurrence graph: {exc}")
+            return
+
+        if not available_items:
+            st.info("No item co-occurrence data available for the selected date range.")
+            return
+
+        if st.session_state["selected_assoc_item"] not in available_items:
+            st.session_state["selected_assoc_item"] = available_items[0]
+
+        left_col, right_col = st.columns(2)
+
+        # Left panel: Common Item Combinations
+        with left_col:
+            st.subheader("Common Item Combinations")
+            left_top_k = int(
+                st.selectbox(
+                    "Top K Combinations",
+                    options=[10, 20, 50],
+                    index=[10, 20, 50].index(self.default_top_k)
+                    if self.default_top_k in [10, 20, 50]
+                    else 0,
+                    key="ia_left_topk",
+                )
+            )
+            comb_df = self.algorithm_service.find_item_combinations(
+                start_date=start_date,
+                end_date=end_date,
+                top_k=left_top_k,
+            )
+            st.dataframe(comb_df, use_container_width=True, hide_index=True)
+
+            if not comb_df.empty:
+                pair_labels = [
+                    f"{idx}: {row['item_a']} + {row['item_b']} ({row['co_occurrence_count']})"
+                    for idx, row in comb_df.iterrows()
+                ]
+                chosen_pair_label = st.selectbox(
+                    "Select a Combination Row to Inspect Item A or Item B",
+                    options=pair_labels,
+                    key="ia_pair_selector",
+                )
+                chosen_idx = int(chosen_pair_label.split(":", 1)[0])
+                chosen_row = comb_df.iloc[chosen_idx]
+                item_a_val = str(chosen_row["item_a"])
+                item_b_val = str(chosen_row["item_b"])
+
+                b_col1, b_col2 = st.columns(2)
+                with b_col1:
+                    if st.button(f"Analyse Item A ({item_a_val})", key="ia_btn_a"):
+                        st.session_state["selected_assoc_item"] = item_a_val
+                        st.session_state["ia_target_item"] = item_a_val
+                        st.rerun()
+                with b_col2:
+                    if st.button(f"Analyse Item B ({item_b_val})", key="ia_btn_b"):
+                        st.session_state["selected_assoc_item"] = item_b_val
+                        st.session_state["ia_target_item"] = item_b_val
+                        st.rerun()
+
+            st.download_button(
+                label="Export CSV (Combinations)",
+                data=self.exporter.to_csv_bytes(comb_df),
+                file_name="common_item_combinations.csv",
+                mime="text/csv",
+                key="ia_export_left",
+            )
+
+        # Right panel: Frequently Bought Together
+        with right_col:
+            st.subheader("Frequently Bought Together")
+            if "ia_target_item" not in st.session_state:
+                st.session_state["ia_target_item"] = st.session_state["selected_assoc_item"]
+
+            selected_target = st.selectbox(
+                "Select Item",
+                options=available_items,
+                key="ia_target_item",
+            )
+            st.session_state["selected_assoc_item"] = selected_target
+
+            right_top_k = int(
+                st.selectbox(
+                    "Top K Associated Items",
+                    options=[10, 20, 50],
+                    index=[10, 20, 50].index(self.default_top_k)
+                    if self.default_top_k in [10, 20, 50]
+                    else 0,
+                    key="ia_right_topk",
+                )
+            )
+
+            rel_df = self.algorithm_service.get_frequently_bought_together(
+                target_item=selected_target,
+                start_date=start_date,
+                end_date=end_date,
+                top_k=right_top_k,
+            )
+            st.dataframe(rel_df, use_container_width=True, hide_index=True)
+
+            st.download_button(
+                label="Export CSV (Associated Items)",
+                data=self.exporter.to_csv_bytes(rel_df),
+                file_name=f"frequently_bought_together_{selected_target.replace(' ', '_')}.csv",
+                mime="text/csv",
+                key="ia_export_right",
+            )
