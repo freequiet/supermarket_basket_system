@@ -5,6 +5,7 @@ from __future__ import annotations
 import matplotlib.pyplot as plt
 from matplotlib.figure import Figure
 import pandas as pd
+import plotly.graph_objects as go
 
 
 class VisualisationService:
@@ -220,4 +221,89 @@ class VisualisationService:
                 )
 
         fig.tight_layout()
+        return fig
+
+    def plot_interactive_member_bar(
+        self,
+        df: pd.DataFrame,
+        top_n: int = 10,
+    ) -> go.Figure:
+        """Create an interactive Warwick-purple Plotly horizontal bar chart for active members."""
+        fig = go.Figure()
+
+        if df.empty:
+            fig.add_annotation(
+                text="No member activity data available for the selected date range.",
+                xref="paper",
+                yref="paper",
+                x=0.5,
+                y=0.5,
+                showarrow=False,
+                font=dict(size=13, color="#6B7280"),
+            )
+            fig.update_layout(
+                title=f"Top {top_n} Most Active Members",
+                height=320,
+                margin=dict(l=20, r=20, t=45, b=20),
+                plot_bgcolor="white",
+                paper_bgcolor="white",
+            )
+            return fig
+
+        plot_df = df.iloc[::-1].reset_index(drop=True)
+        member_ids = plot_df["member_id"].astype(int).tolist()
+        y_labels = [f"Member #{m}" for m in member_ids]
+        basket_counts = plot_df["basket_count"].astype(int).tolist()
+        item_counts = plot_df["item_record_count"].astype(int).tolist()
+
+        fig.add_trace(
+            go.Bar(
+                x=basket_counts,
+                y=y_labels,
+                orientation="h",
+                customdata=member_ids,
+                text=basket_counts,
+                textposition="outside",
+                marker=dict(
+                    color=self.PRIMARY_PURPLE,
+                    line=dict(color=self.EDGE_PURPLE, width=0.8),
+                ),
+                hovertemplate=(
+                    "<b>%{y}</b><br>"
+                    "Basket Count: %{x}<br>"
+                    "Total Item Records: %{customdata}<extra></extra>"
+                ),
+            )
+        )
+
+        # Put item_record_count in hovertext while keeping customdata strictly as member_id
+        fig.data[0].hovertext = [
+            f"Member #{m} | Baskets: {b} | Item Records: {i}"
+            for m, b, i in zip(member_ids, basket_counts, item_counts)
+        ]
+        fig.data[0].hovertemplate = "%{hovertext}<extra></extra>"
+
+        dynamic_height = max(320, min(780, 26 * len(plot_df) + 110))
+        max_x = max(basket_counts) if basket_counts else 1
+        fig.update_layout(
+            title=dict(
+                text=f"Top {top_n} Most Active Members (Click a bar to inspect purchase history)",
+                font=dict(size=15, color="#1F2937"),
+            ),
+            xaxis=dict(
+                title="Basket Count",
+                range=[0, max_x * 1.15],
+                gridcolor=self.GRID_COLOR,
+                zeroline=False,
+            ),
+            yaxis=dict(
+                title="Member ID",
+                type="category",
+            ),
+            height=dynamic_height,
+            margin=dict(l=20, r=30, t=48, b=35),
+            plot_bgcolor="white",
+            paper_bgcolor="white",
+            clickmode="event+select",
+        )
         return fig

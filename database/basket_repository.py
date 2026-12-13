@@ -359,7 +359,7 @@ class BasketRepository:
             sql += " AND COUNT(pr.record_id) <= ?"
             params.append(int(max_basket_size))
 
-        sql += " ORDER BY b.purchase_date DESC, b.basket_id DESC"
+        sql += " ORDER BY b.purchase_date ASC, b.member_id ASC, b.basket_id ASC"
 
         with self.db_manager.connect() as conn:
             rows = conn.execute(sql, params).fetchall()

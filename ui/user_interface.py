@@ -30,8 +30,7 @@ class UserInterface:
             "Basket Search",
         ),
         "Member & Item Analytics": (
-            "Most Active Members",
-            "Member Purchase History",
+            "Member Analytics",
             "Item Popularity",
             "Item Repeat Purchases",
         ),
@@ -322,10 +321,8 @@ class UserInterface:
             self.show_purchase_records_management()
         elif page == "Basket Search":
             self.show_basket_search()
-        elif page == "Most Active Members":
-            self.show_most_active_members()
-        elif page == "Member Purchase History":
-            self.show_member_purchase_history()
+        elif page == "Member Analytics":
+            self.show_member_analytics()
         elif page == "Item Popularity":
             self.show_item_popularity()
         elif page == "Item Repeat Purchases":
@@ -836,7 +833,7 @@ class UserInterface:
     # 4. Basket Search & Basket Details + Delete Entire Basket
     # ------------------------------------------------------------------
     def show_basket_search(self) -> None:
-        """Render basket-level search, basket item breakdown, full export, and basket deletion."""
+        """Render basket-level search, row-linked basket details, summary banner, and basket deletion."""
         st.header("Basket Search")
         st.caption("Inspect shopping baskets, view item breakdowns, or delete an entire basket.")
 
@@ -845,11 +842,11 @@ class UserInterface:
             default_all_time=True,
         )
 
-        c1, c2, c3, c4, c5 = st.columns([1, 1, 1, 1, 1.5])
+        c1, c2, c3, c4, c5 = st.columns([1.1, 1.1, 1, 1, 1.4])
         with c1:
-            basket_id_raw = st.text_input("Basket ID", key="bs_basket_id")
+            basket_id_raw = st.text_input("Basket ID (Exact)", key="bs_basket_id")
         with c2:
-            member_id_raw = st.text_input("Member ID", key="bs_member_id")
+            member_id_raw = st.text_input("Member ID (Exact)", key="bs_member_id")
         with c3:
             min_size_val = st.number_input(
                 "Minimum Basket Size",
@@ -859,12 +856,12 @@ class UserInterface:
                 key="bs_min_size",
             )
         with c4:
-            max_size_val = st.number_input(
+            max_size_raw = st.text_input(
                 "Maximum Basket Size",
-                min_value=0,
-                step=1,
-                value=0,
+                value="",
+                placeholder="No Maximum",
                 key="bs_max_size",
+                help="Leave blank for no upper limit.",
             )
         with c5:
             item_keyword_raw = st.text_input("Item Keyword", key="bs_item_keyword")
@@ -873,7 +870,7 @@ class UserInterface:
         if basket_id_raw.strip():
             parsed_b = self.cleaner.parse_member_id(basket_id_raw)
             if parsed_b is None:
-                st.error("Basket ID must be a valid integer.")
+                st.error("Basket ID must be a valid positive integer.")
                 return
             basket_id_param = parsed_b
 
@@ -881,12 +878,19 @@ class UserInterface:
         if member_id_raw.strip():
             parsed_m = self.cleaner.parse_member_id(member_id_raw)
             if parsed_m is None:
-                st.error("Member ID must be a valid integer.")
+                st.error("Member ID must be a valid positive integer.")
                 return
             member_id_param = parsed_m
 
+        max_size_param: int | None = None
+        if max_size_raw.strip():
+            parsed_max = self.cleaner.parse_member_id(max_size_raw)
+            if parsed_max is None:
+                st.error("Maximum Basket Size must be a positive integer or left blank.")
+                return
+            max_size_param = parsed_max
+
         min_size_param = int(min_size_val) if int(min_size_val) > 0 else None
-        max_size_param = int(max_size_val) if int(max_size_val) > 0 else None
 
         try:
             baskets = self.repository.search_baskets(
@@ -910,7 +914,10 @@ class UserInterface:
 
         left_info, right_exp = st.columns([3, 1])
         with left_info:
-            st.write(f"Matching baskets: **{len(baskets_df):,}**")
+            st.write(
+                f"Matching baskets: **{len(baskets_df):,}** "
+                "(Sorted by Purchase Date ASC, Member ID ASC, Basket ID ASC)"
+            )
         with right_exp:
             st.download_button(
                 label="Export CSV (All Matching)",
@@ -921,10 +928,13 @@ class UserInterface:
             )
 
         page_df, _, _ = self._paginate_dataframe(baskets_df, key_prefix="bs_table")
-        st.dataframe(
+        table_event = st.dataframe(
             page_df,
             use_container_width=True,
             hide_index=True,
+            on_select="rerun",
+            selection_mode="single-row",
+            key="bs_grid_selection",
             column_config={
                 "basket_id": st.column_config.NumberColumn("Basket ID", format="%d"),
                 "member_id": st.column_config.NumberColumn("Member ID", format="%d"),
@@ -933,12 +943,40 @@ class UserInterface:
             },
         )
 
+        selected_rows = (
+            table_event.selection.rows
+            if hasattr(table_event, "selection") and table_event.selection is not None
+            else []
+        )
+        if selected_rows and not page_df.empty:
+            clicked_idx = selected_rows[0]
+            if 0 <= clicked_idx < len(page_df):
+                clicked_basket_id = int(page_df.iloc[clicked_idx]["basket_id"])
+                st.session_state["bs_detail_id"] = clicked_basket_id
+
         if not baskets_df.empty:
             st.markdown("---")
             st.subheader("Basket Details & Basket Deletion")
             basket_ids = baskets_df["basket_id"].astype(int).tolist()
+            if "bs_detail_id" not in st.session_state or st.session_state["bs_detail_id"] not in basket_ids:
+                st.session_state["bs_detail_id"] = basket_ids[0]
+
             chosen_basket_id = int(
-                st.selectbox("Select a Basket ID to view item details", options=basket_ids, key="bs_detail_id")
+                st.selectbox(
+                    "Select a Basket ID to view item details (or click a row in the table above)",
+                    options=basket_ids,
+                    key="bs_detail_id",
+                )
+            )
+
+            selected_basket_row = baskets_df[baskets_df["basket_id"] == chosen_basket_id].iloc[0]
+            sel_member_id = int(selected_basket_row["member_id"])
+            sel_purchase_date = str(selected_basket_row["purchase_date"])
+            sel_basket_size = int(selected_basket_row["basket_size"])
+
+            st.info(
+                f"Basket #{chosen_basket_id} | Member #{sel_member_id} | "
+                f"Date: {sel_purchase_date} | {sel_basket_size} Items"
             )
 
             details = self.repository.get_basket_details(chosen_basket_id)
@@ -977,67 +1015,99 @@ class UserInterface:
                     st.error(f"Failed to delete basket: {exc}")
 
     # ------------------------------------------------------------------
-    # 5. Most Active Members
+    # 5. Member Analytics (Merged: Most Active Members + Purchase History)
     # ------------------------------------------------------------------
-    def show_most_active_members(self) -> None:
-        """Render Top 10 Most Active Members horizontal bar chart and summary table."""
-        st.header("Most Active Members")
+    def show_member_analytics(self) -> None:
+        """Render interactive Most Active Members bar chart linked to full Member Purchase History."""
+        st.header("Member Analytics")
+        st.caption(
+            "Identify top active members by basket count and click any bar to inspect their complete purchase history."
+        )
+
+        # ---- Section 1: Most Active Members ----
+        st.subheader("Most Active Members")
         start_date, end_date = self._render_date_range_filter(
-            key_prefix="mam",
+            key_prefix="ma",
             default_all_time=True,
         )
 
+        top_n = int(
+            st.selectbox(
+                "Top N",
+                options=[10, 20, 50],
+                index=0,
+                key="ma_top_n",
+            )
+        )
+
+        if "ma_member_id_input" not in st.session_state:
+            st.session_state["ma_member_id_input"] = ""
+        if "ma_last_chart_selection" not in st.session_state:
+            st.session_state["ma_last_chart_selection"] = None
+
         try:
-            df = self.analytics.get_most_active_members(
+            active_df = self.analytics.get_most_active_members(
                 start_date=start_date,
                 end_date=end_date,
-                top_k=self.default_top_k,
+                top_k=top_n,
             )
-            chart_col, table_col = st.columns([1.35, 1])
-            with chart_col:
-                fig = self.visualisation.plot_bar_chart(
-                    df=df,
-                    x_col="basket_count",
-                    y_col="member_id",
-                    title="Top 10 Most Active Members",
-                    x_label="Basket Count",
-                    y_label="Member ID",
-                    horizontal=True,
-                    annotate_values=True,
-                )
-                st.pyplot(fig, use_container_width=True)
-            with table_col:
-                st.dataframe(
-                    df,
-                    use_container_width=True,
-                    hide_index=True,
-                    column_config={
-                        "member_id": st.column_config.NumberColumn("Member ID", format="%d"),
-                        "basket_count": st.column_config.NumberColumn("Basket Count", format="%d"),
-                        "item_record_count": st.column_config.NumberColumn("Item Records", format="%d"),
-                    },
-                )
-                st.download_button(
-                    label="Export CSV",
-                    data=self.exporter.to_csv_bytes(df),
-                    file_name="most_active_members.csv",
-                    mime="text/csv",
-                )
+            fig = self.visualisation.plot_interactive_member_bar(
+                df=active_df,
+                top_n=top_n,
+            )
+            chart_event = st.plotly_chart(
+                fig,
+                use_container_width=True,
+                on_select="rerun",
+                selection_mode="points",
+                key="ma_active_members_chart",
+            )
+
+            selected_points = []
+            if hasattr(chart_event, "selection") and chart_event.selection is not None:
+                selected_points = chart_event.selection.get("points", [])
+            elif isinstance(chart_event, dict):
+                selected_points = chart_event.get("selection", {}).get("points", [])
+
+            if selected_points:
+                point = selected_points[0]
+                clicked_member: int | None = None
+                if "customdata" in point and point["customdata"] is not None:
+                    raw_cd = point["customdata"]
+                    clicked_member = int(raw_cd[0] if isinstance(raw_cd, list) else raw_cd)
+                elif "y" in point and point["y"] is not None:
+                    y_text = str(point["y"]).replace("Member #", "").strip()
+                    clicked_member = self.cleaner.parse_member_id(y_text)
+
+                point_idx = point.get("point_index")
+                current_selection_sig = (point_idx, clicked_member)
+
+                if (
+                    clicked_member is not None
+                    and current_selection_sig != st.session_state["ma_last_chart_selection"]
+                ):
+                    st.session_state["ma_last_chart_selection"] = current_selection_sig
+                    st.session_state["ma_member_id_input"] = str(clicked_member)
+                    st.rerun()
+            else:
+                st.session_state["ma_last_chart_selection"] = None
         except Exception as exc:
-            self.logger.error(f"Most active members error: {exc}")
+            self.logger.error(f"Member analytics chart error: {exc}")
             st.error(f"Failed to load most active members: {exc}")
 
-    # ------------------------------------------------------------------
-    # 6. Member Purchase History (Independent of top time filter)
-    # ------------------------------------------------------------------
-    def show_member_purchase_history(self) -> None:
-        """Render exact Member ID lookup with full-history metrics and basket summary table."""
-        st.header("Member Purchase History")
-        st.caption("Displays full purchase history for the specified member regardless of date filters.")
+        # ---- Section 2: Member Purchase History ----
+        st.markdown("---")
+        st.subheader("Member Purchase History")
+        st.info("Showing complete purchase history for the selected member (all dates).")
 
-        member_query_raw = st.text_input("Member ID (Exact Search)", key="mph_member_id")
+        member_query_raw = st.text_input(
+            "Member ID (Exact Search)",
+            key="ma_member_id_input",
+            placeholder="Click a bar above or enter a Member ID (e.g., 1379)",
+        )
+
         if not member_query_raw.strip():
-            st.info("Enter a Member ID above to view purchase history.")
+            st.caption("Select a member from the chart above or enter a Member ID to view purchase history.")
             return
 
         parsed_member = self.cleaner.parse_member_id(member_query_raw)
@@ -1063,7 +1133,7 @@ class UserInterface:
         m4.metric("Last Purchase Date", str(data["last_purchase_date"]))
 
         history_df: pd.DataFrame = data["history_df"]
-        page_df, _, _ = self._paginate_dataframe(history_df, key_prefix="mph_table")
+        page_df, _, _ = self._paginate_dataframe(history_df, key_prefix="ma_history_table")
         st.dataframe(
             page_df,
             use_container_width=True,
@@ -1081,6 +1151,7 @@ class UserInterface:
             file_name=f"member_{parsed_member}_history.csv",
             mime="text/csv",
         )
+
 
     # ------------------------------------------------------------------
     # 7. Item Popularity
