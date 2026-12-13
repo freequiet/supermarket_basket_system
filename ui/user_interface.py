@@ -29,13 +29,10 @@ class UserInterface:
             "Purchase Records Management",
             "Basket Search",
         ),
-        "Member & Item Analytics": (
+        "Data Analytics": (
             "Member Analytics",
             "Item Analytics",
-        ),
-        "Trends & Associations": (
-            "Basket Activity Trends",
-            "Basket Size Distribution",
+            "Basket Analytics",
             "Item Associations",
         ),
     }
@@ -324,10 +321,8 @@ class UserInterface:
             self.show_member_analytics()
         elif page == "Item Analytics":
             self.show_item_analytics()
-        elif page == "Basket Activity Trends":
-            self.show_basket_activity_trends()
-        elif page == "Basket Size Distribution":
-            self.show_basket_size_distribution()
+        elif page == "Basket Analytics":
+            self.show_basket_analytics()    
         elif page == "Item Associations":
             self.show_item_associations()
 
@@ -1362,127 +1357,120 @@ class UserInterface:
 
 
     # ------------------------------------------------------------------
-    # 9. Basket Activity Trends
+    # 7. Basket Analytics (Merged: Basket Activity Trends + Basket Size Distribution)
     # ------------------------------------------------------------------
-    def show_basket_activity_trends(self) -> None:
-        """Render compact line chart of basket counts over time with Monthly / Daily toggle."""
-        st.header("Basket Activity Trends")
+    def show_basket_analytics(self) -> None:
+        """Render shared date filter, interactive Basket Activity Trends, and discrete Basket Size Distribution."""
+        st.header("Basket Analytics")
+        st.caption("Explore shopping basket activity over time and basket size distribution.")
+
+        # ---- Part 1: Shared Date Filter ----
         start_date, end_date = self._render_date_range_filter(
-            key_prefix="bat",
+            key_prefix="ba_shared",
             default_all_time=True,
         )
 
-        granularity_choice = st.radio(
-            "Time Granularity",
-            options=["Monthly", "Daily"],
-            index=0,
-            horizontal=True,
-            key="bat_granularity",
-        )
+        # ---- Part 2: Basket Activity Trends ----
+        st.markdown("---")
+        st.subheader("Basket Activity Trends")
+
+        t_col1, t_col2 = st.columns([3, 1])
+        with t_col1:
+            granularity_choice = st.radio(
+                "Time Granularity",
+                options=["Monthly", "Daily"],
+                index=0,
+                horizontal=True,
+                key="ba_trends_granularity",
+            )
         gran_key = "monthly" if granularity_choice == "Monthly" else "daily"
 
         try:
-            df = self.analytics.get_basket_activity_trends(
+            trends_df = self.analytics.get_basket_activity_trends(
                 granularity=gran_key,
                 start_date=start_date,
                 end_date=end_date,
             )
-            chart_col, table_col = st.columns([1.45, 1])
-            with chart_col:
-                fig = self.visualisation.plot_line_chart(
-                    df=df,
-                    x_col="period",
-                    y_col="basket_count",
-                    title="Basket Activity Over Time",
-                    x_label="Date / Month",
-                    y_label="Number of Baskets",
-                )
-                st.pyplot(fig, use_container_width=True)
-            with table_col:
-                st.dataframe(
-                    df,
-                    use_container_width=True,
-                    hide_index=True,
-                    column_config={
-                        "period": st.column_config.TextColumn("Period"),
-                        "basket_count": st.column_config.NumberColumn("Number of Baskets", format="%d"),
-                    },
-                )
+            with t_col2:
+                st.write("")
                 st.download_button(
                     label="Export CSV",
-                    data=self.exporter.to_csv_bytes(df),
+                    data=self.exporter.to_csv_bytes(trends_df),
                     file_name=f"basket_activity_{gran_key}.csv",
                     mime="text/csv",
+                    key="ba_export_trends",
+                    use_container_width=True,
                 )
+
+            trends_fig = self.visualisation.plot_interactive_basket_trends(
+                df=trends_df,
+                granularity=gran_key,
+            )
+            st.plotly_chart(
+                trends_fig,
+                use_container_width=True,
+                key="ba_trends_chart",
+            )
         except Exception as exc:
             self.logger.error(f"Basket activity trends error: {exc}")
             st.error(f"Failed to load basket activity trends: {exc}")
 
-    # ------------------------------------------------------------------
-    # 10. Basket Size Distribution
-    # ------------------------------------------------------------------
-    def show_basket_size_distribution(self) -> None:
-        """Render compact discrete histogram of basket sizes with overflow bucket grouping."""
-        st.header("Basket Size Distribution")
-        start_date, end_date = self._render_date_range_filter(
-            key_prefix="bsd",
-            default_all_time=True,
-        )
+        # ---- Part 3: Basket Size Distribution ----
+        st.markdown("---")
+        st.subheader("Basket Size Distribution")
 
-        threshold_val = int(
-            st.number_input(
-                "Group Basket Sizes >= Threshold Into One Bucket",
-                min_value=2,
-                max_value=50,
-                step=1,
-                value=6,
-                key="bsd_threshold",
+        d_col1, d_col2 = st.columns([3, 1])
+        with d_col1:
+            threshold_val = int(
+                st.number_input(
+                    "Basket Size Threshold (Group sizes >= threshold into one bucket)",
+                    min_value=2,
+                    max_value=50,
+                    step=1,
+                    value=6,
+                    key="ba_size_threshold",
+                )
             )
-        )
 
         try:
-            df = self.analytics.get_basket_size_distribution(
+            dist_df = self.analytics.get_basket_size_distribution(
                 start_date=start_date,
                 end_date=end_date,
                 bucket_threshold=threshold_val,
             )
-            chart_col, table_col = st.columns([1.35, 1])
-            with chart_col:
-                fig = self.visualisation.plot_histogram(
-                    df=df,
-                    x_col="size_bucket",
-                    y_col="basket_count",
-                    title="Basket Size Distribution",
-                    x_label="Number of Item Records per Basket",
-                    y_label="Number of Baskets",
-                )
-                st.pyplot(fig, use_container_width=True)
-            with table_col:
-                st.dataframe(
-                    df,
-                    use_container_width=True,
-                    hide_index=True,
-                    column_config={
-                        "size_bucket": st.column_config.TextColumn("Basket Size"),
-                        "basket_count": st.column_config.NumberColumn("Number of Baskets", format="%d"),
-                    },
-                )
+            with d_col2:
+                st.write("")
                 st.download_button(
                     label="Export CSV",
-                    data=self.exporter.to_csv_bytes(df),
+                    data=self.exporter.to_csv_bytes(dist_df),
                     file_name="basket_size_distribution.csv",
                     mime="text/csv",
+                    key="ba_export_dist",
+                    use_container_width=True,
                 )
+
+            dist_fig = self.visualisation.plot_interactive_basket_size_dist(
+                df=dist_df,
+            )
+            st.plotly_chart(
+                dist_fig,
+                use_container_width=True,
+                key="ba_size_dist_chart",
+            )
         except Exception as exc:
             self.logger.error(f"Basket size distribution error: {exc}")
             st.error(f"Failed to load basket size distribution: {exc}")
-
+            
     # ------------------------------------------------------------------
-    # 11. Item Associations
+    # 8. Item Associations
     # ------------------------------------------------------------------
     def show_item_associations(self) -> None:
-        """Render shared date filter, Common Item Combinations on left, and Frequently Bought Together on right."""
+        """Render shared date filter, row-linked Common Item Combinations, and Frequently Bought Together."""
         st.header("Item Associations")
+        st.caption(
+            "Discover common item pairs across baskets and inspect items frequently bought together."
+        )
+
         start_date, end_date = self._render_date_range_filter(
             key_prefix="ia",
             default_all_time=True,
@@ -1502,32 +1490,71 @@ class UserInterface:
             st.info("No item co-occurrence data available for the selected date range.")
             return
 
-        if st.session_state["selected_assoc_item"] not in available_items:
+        if "selected_assoc_item" not in st.session_state or st.session_state["selected_assoc_item"] not in available_items:
             st.session_state["selected_assoc_item"] = available_items[0]
+        if "ia_target_item" not in st.session_state or st.session_state["ia_target_item"] not in available_items:
+            st.session_state["ia_target_item"] = st.session_state["selected_assoc_item"]
+        if "ia_last_row_idx" not in st.session_state:
+            st.session_state["ia_last_row_idx"] = None
+        if "ia_active_side" not in st.session_state:
+            st.session_state["ia_active_side"] = "A"
 
-        left_col, right_col = st.columns(2)
+        st.markdown(
+            """
+            <style>
+            .ia-v-divider {
+                border-left: 1px solid #E5E7EB;
+                height: 100%;
+                min-height: 520px;
+                margin: 0 auto;
+                width: 1px;
+            }
+            </style>
+            """,
+            unsafe_allow_html=True,
+        )
+
+        left_col, div_col, right_col = st.columns([1, 0.04, 1])
 
         with left_col:
-            st.subheader("Common Item Combinations")
-            left_top_k = int(
-                st.selectbox(
-                    "Top K Combinations",
-                    options=[10, 20, 50],
-                    index=[10, 20, 50].index(self.default_top_k)
-                    if self.default_top_k in [10, 20, 50]
-                    else 0,
-                    key="ia_left_topk",
+            l_hdr, l_exp = st.columns([1.85, 1])
+            with l_hdr:
+                st.subheader("Common Item Combinations")
+            with l_exp:
+                left_top_k = int(
+                    st.selectbox(
+                        "Top K Combinations",
+                        options=[10, 20, 50],
+                        index=[10, 20, 50].index(self.default_top_k)
+                        if self.default_top_k in [10, 20, 50]
+                        else 0,
+                        key="ia_left_topk",
+                    )
                 )
-            )
+
             comb_df = self.algorithm_service.find_item_combinations(
                 start_date=start_date,
                 end_date=end_date,
                 top_k=left_top_k,
             )
-            st.dataframe(
+
+            with l_exp:
+                st.download_button(
+                    label="Export CSV",
+                    data=self.exporter.to_csv_bytes(comb_df),
+                    file_name="common_item_combinations.csv",
+                    mime="text/csv",
+                    key="ia_export_left",
+                    use_container_width=True,
+                )
+
+            comb_event = st.dataframe(
                 comb_df,
                 use_container_width=True,
                 hide_index=True,
+                on_select="rerun",
+                selection_mode="single-row",
+                key="ia_comb_grid_selection",
                 column_config={
                     "item_a": st.column_config.TextColumn("Item A"),
                     "item_b": st.column_config.TextColumn("Item B"),
@@ -1538,63 +1565,79 @@ class UserInterface:
                 },
             )
 
+            selected_comb_rows = (
+                comb_event.selection.rows
+                if hasattr(comb_event, "selection") and comb_event.selection is not None
+                else []
+            )
             if not comb_df.empty:
-                pair_labels = [
-                    f"{idx}: {row['item_a']} + {row['item_b']} ({row['co_occurrence_count']})"
-                    for idx, row in comb_df.iterrows()
-                ]
-                chosen_pair_label = st.selectbox(
-                    "Select a Combination Row to Inspect Item A or Item B",
-                    options=pair_labels,
-                    key="ia_pair_selector",
+                active_row_idx = (
+                    int(selected_comb_rows[0])
+                    if selected_comb_rows and 0 <= selected_comb_rows[0] < len(comb_df)
+                    else 0
                 )
-                chosen_idx = int(chosen_pair_label.split(":", 1)[0])
-                chosen_row = comb_df.iloc[chosen_idx]
+
+                # When the selected row changes, default to Item A and sync Select Item
+                if active_row_idx != st.session_state["ia_last_row_idx"]:
+                    st.session_state["ia_last_row_idx"] = active_row_idx
+                    st.session_state["ia_active_side"] = "A"
+                    first_item_a = str(comb_df.iloc[active_row_idx]["item_a"])
+                    if first_item_a in available_items:
+                        st.session_state["ia_target_item"] = first_item_a
+                        st.session_state["selected_assoc_item"] = first_item_a
+
+                chosen_row = comb_df.iloc[active_row_idx]
                 item_a_val = str(chosen_row["item_a"])
                 item_b_val = str(chosen_row["item_b"])
 
+                st.caption(f"Selected Combination: **{item_a_val}** ↔ **{item_b_val}**")
+
                 b_col1, b_col2 = st.columns(2)
                 with b_col1:
-                    if st.button(f"Analyse Item A ({item_a_val})", key="ia_btn_a", use_container_width=True):
-                        st.session_state["selected_assoc_item"] = item_a_val
-                        st.session_state["ia_target_item"] = item_a_val
-                        st.rerun()
+                    if st.button(
+                        f"Analyse Item A ({item_a_val})",
+                        key="ia_btn_a",
+                        type="primary" if st.session_state["ia_active_side"] == "A" else "secondary",
+                        use_container_width=True,
+                    ):
+                        st.session_state["ia_active_side"] = "A"
+                        if item_a_val in available_items:
+                            st.session_state["selected_assoc_item"] = item_a_val
+                            st.session_state["ia_target_item"] = item_a_val
+                            st.rerun()
                 with b_col2:
-                    if st.button(f"Analyse Item B ({item_b_val})", key="ia_btn_b", use_container_width=True):
-                        st.session_state["selected_assoc_item"] = item_b_val
-                        st.session_state["ia_target_item"] = item_b_val
-                        st.rerun()
+                    if st.button(
+                        f"Analyse Item B ({item_b_val})",
+                        key="ia_btn_b",
+                        type="primary" if st.session_state["ia_active_side"] == "B" else "secondary",
+                        use_container_width=True,
+                    ):
+                        st.session_state["ia_active_side"] = "B"
+                        if item_b_val in available_items:
+                            st.session_state["selected_assoc_item"] = item_b_val
+                            st.session_state["ia_target_item"] = item_b_val
+                            st.rerun()
 
-            st.download_button(
-                label="Export CSV (Combinations)",
-                data=self.exporter.to_csv_bytes(comb_df),
-                file_name="common_item_combinations.csv",
-                mime="text/csv",
-                key="ia_export_left",
-            )
+        with div_col:
+            st.markdown('<div class="ia-v-divider"></div>', unsafe_allow_html=True)
 
         with right_col:
-            st.subheader("Frequently Bought Together")
-            if "ia_target_item" not in st.session_state:
-                st.session_state["ia_target_item"] = st.session_state["selected_assoc_item"]
+            selected_target = str(st.session_state["ia_target_item"])
 
-            selected_target = st.selectbox(
-                "Select Item",
-                options=available_items,
-                key="ia_target_item",
-            )
-            st.session_state["selected_assoc_item"] = selected_target
-
-            right_top_k = int(
-                st.selectbox(
-                    "Top K Associated Items",
-                    options=[10, 20, 50],
-                    index=[10, 20, 50].index(self.default_top_k)
-                    if self.default_top_k in [10, 20, 50]
-                    else 0,
-                    key="ia_right_topk",
+            r_hdr, r_exp = st.columns([1.85, 1])
+            with r_hdr:
+                st.subheader("Frequently Bought Together")
+            with r_exp:
+                right_top_k = int(
+                    st.selectbox(
+                        "Top K Associated Items",
+                        options=[10, 20, 50],
+                        index=[10, 20, 50].index(self.default_top_k)
+                        if self.default_top_k in [10, 20, 50]
+                        else 0,
+                        key="ia_right_topk",
+                    )
                 )
-            )
 
             rel_df = self.algorithm_service.get_frequently_bought_together(
                 target_item=selected_target,
@@ -1602,6 +1645,24 @@ class UserInterface:
                 end_date=end_date,
                 top_k=right_top_k,
             )
+
+            with r_exp:
+                st.download_button(
+                    label="Export CSV",
+                    data=self.exporter.to_csv_bytes(rel_df),
+                    file_name=f"frequently_bought_together_{selected_target.replace(' ', '_')}.csv",
+                    mime="text/csv",
+                    key="ia_export_right",
+                    use_container_width=True,
+                )
+
+            st.selectbox(
+                "Select Item",
+                options=available_items,
+                key="ia_target_item",
+            )
+            st.session_state["selected_assoc_item"] = str(st.session_state["ia_target_item"])
+
             st.dataframe(
                 rel_df,
                 use_container_width=True,
@@ -1613,17 +1674,11 @@ class UserInterface:
                         format="%d",
                     ),
                     "confidence_pct": st.column_config.NumberColumn(
-                        "Confidence (%)",
+                        "Confidence (%) ?",
                         format="%.2f%%",
                         help=self.CONFIDENCE_TOOLTIP,
                     ),
                 },
             )
 
-            st.download_button(
-                label="Export CSV (Associated Items)",
-                data=self.exporter.to_csv_bytes(rel_df),
-                file_name=f"frequently_bought_together_{selected_target.replace(' ', '_')}.csv",
-                mime="text/csv",
-                key="ia_export_right",
-            )
+

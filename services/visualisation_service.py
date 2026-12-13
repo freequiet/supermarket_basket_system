@@ -385,3 +385,163 @@ class VisualisationService:
             clickmode="event+select",
         )
         return fig
+
+    def plot_interactive_basket_trends(
+        self,
+        df: pd.DataFrame,
+        granularity: str = "monthly",
+    ) -> go.Figure:
+        """Create an interactive Warwick-purple Plotly line chart for basket activity trends."""
+        fig = go.Figure()
+        period_label = "Month" if granularity == "monthly" else "Date"
+
+        if df.empty or "period" not in df.columns or "basket_count" not in df.columns:
+            fig.add_annotation(
+                text="No basket activity data available for the selected date range.",
+                xref="paper",
+                yref="paper",
+                x=0.5,
+                y=0.5,
+                showarrow=False,
+                font=dict(size=13, color="#6B7280"),
+            )
+            fig.update_layout(
+                title="Basket Activity Over Time",
+                height=340,
+                margin=dict(l=20, r=20, t=48, b=35),
+                plot_bgcolor="white",
+                paper_bgcolor="white",
+            )
+            return fig
+
+        periods = df["period"].astype(str).tolist()
+        counts = df["basket_count"].astype(int).tolist()
+
+        fig.add_trace(
+            go.Scatter(
+                x=periods,
+                y=counts,
+                mode="lines+markers",
+                line=dict(color=self.PRIMARY_PURPLE, width=2.5),
+                marker=dict(
+                    color=self.PRIMARY_PURPLE,
+                    size=6,
+                    line=dict(color=self.EDGE_PURPLE, width=1),
+                ),
+                hovertemplate=(
+                    f"<b>{period_label}:</b> %{{x}}<br>"
+                    "<b>Basket Count:</b> %{y:,}<extra></extra>"
+                ),
+            )
+        )
+
+        fig.update_layout(
+            title=dict(
+                text="Basket Activity Over Time (Drag to zoom, double-click to reset)",
+                font=dict(size=15, color="#1F2937"),
+            ),
+            xaxis=dict(
+                title=period_label,
+                gridcolor=self.GRID_COLOR,
+                zeroline=False,
+            ),
+            yaxis=dict(
+                title="Number of Baskets",
+                gridcolor=self.GRID_COLOR,
+                zeroline=False,
+            ),
+            height=380,
+            margin=dict(l=20, r=20, t=48, b=35),
+            plot_bgcolor="white",
+            paper_bgcolor="white",
+            hovermode="closest",
+        )
+        return fig
+
+    def plot_interactive_basket_size_dist(
+        self,
+        df: pd.DataFrame,
+    ) -> go.Figure:
+        """Create a discrete-category Warwick-purple Plotly bar chart for basket size distribution."""
+        fig = go.Figure()
+
+        if df.empty or "size_bucket" not in df.columns or "basket_count" not in df.columns:
+            fig.add_annotation(
+                text="No basket size distribution data available for the selected date range.",
+                xref="paper",
+                yref="paper",
+                x=0.5,
+                y=0.5,
+                showarrow=False,
+                font=dict(size=13, color="#6B7280"),
+            )
+            fig.update_layout(
+                title="Basket Size Distribution",
+                height=340,
+                margin=dict(l=20, r=20, t=48, b=35),
+                plot_bgcolor="white",
+                paper_bgcolor="white",
+            )
+            return fig
+
+        categories = df["size_bucket"].astype(str).tolist()
+        counts = df["basket_count"].astype(int).tolist()
+        total_baskets = sum(counts)
+        percentages = [
+            (cnt / total_baskets * 100.0) if total_baskets > 0 else 0.0
+            for cnt in counts
+        ]
+
+        fig.add_trace(
+            go.Bar(
+                x=categories,
+                y=counts,
+                text=[f"{cnt:,}" for cnt in counts],
+                textposition="outside",
+                customdata=percentages,
+                marker=dict(
+                    color=self.PRIMARY_PURPLE,
+                    line=dict(color=self.EDGE_PURPLE, width=0.8),
+                ),
+                hovertemplate=(
+                    "Basket Size: %{x}<br>"
+                    "Number of Baskets: %{y:,}<br>"
+                    "Percentage: %{customdata:.1f}%<extra></extra>"
+                ),
+            )
+        )
+
+        max_cnt = max(counts) if counts else 1
+        fig.update_layout(
+            title=dict(
+                text="Basket Size Distribution (Discrete Categories)",
+                font=dict(size=15, color="#1F2937"),
+            ),
+            xaxis=dict(
+                title="Basket Size",
+                type="category",
+                categoryorder="array",
+                categoryarray=categories,
+                gridcolor=self.GRID_COLOR,
+                zeroline=False,
+            ),
+            yaxis=dict(
+                title="Number of Baskets",
+                range=[0, max_cnt * 1.15],
+                gridcolor=self.GRID_COLOR,
+                zeroline=False,
+            ),
+            height=380,
+            margin=dict(l=20, r=20, t=48, b=35),
+            plot_bgcolor="white",
+            paper_bgcolor="white",
+        )
+        return fig
+
+
+
+
+
+
+
+
