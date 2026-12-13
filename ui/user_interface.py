@@ -31,8 +31,7 @@ class UserInterface:
         ),
         "Member & Item Analytics": (
             "Member Analytics",
-            "Item Popularity",
-            "Item Repeat Purchases",
+            "Item Analytics",
         ),
         "Trends & Associations": (
             "Basket Activity Trends",
@@ -323,10 +322,8 @@ class UserInterface:
             self.show_basket_search()
         elif page == "Member Analytics":
             self.show_member_analytics()
-        elif page == "Item Popularity":
-            self.show_item_popularity()
-        elif page == "Item Repeat Purchases":
-            self.show_item_repeat_purchases()
+        elif page == "Item Analytics":
+            self.show_item_analytics()
         elif page == "Basket Activity Trends":
             self.show_basket_activity_trends()
         elif page == "Basket Size Distribution":
@@ -1151,18 +1148,31 @@ class UserInterface:
             file_name=f"member_{parsed_member}_history.csv",
             mime="text/csv",
         )
-
-
+        
     # ------------------------------------------------------------------
-    # 7. Item Popularity
+    # 6. Item Analytics (Merged: Item Popularity + Item Repeat Purchases)
     # ------------------------------------------------------------------
-    def show_item_popularity(self) -> None:
-        """Render Top/Bottom 10 item popularity horizontal bar chart and data table."""
-        st.header("Item Popularity")
+    def show_item_analytics(self) -> None:
+        """Render shared date filter, interactive Item Popularity bar chart, and linked Item Repeat Purchases."""
+        st.header("Item Analytics")
+        st.caption("Explore item popularity and repeat purchasing behaviour.")
+
+        # ---- Part 1: Shared Date Filter ----
         start_date, end_date = self._render_date_range_filter(
-            key_prefix="ip",
+            key_prefix="ia_shared",
             default_all_time=True,
         )
+
+        if "ia_repeat_keyword" not in st.session_state:
+            st.session_state["ia_repeat_keyword"] = ""
+        if "ia_last_bar_selection" not in st.session_state:
+            st.session_state["ia_last_bar_selection"] = None            
+        if "ia_chart_nonce" not in st.session_state:
+            st.session_state["ia_chart_nonce"] = 0
+
+        # ---- Part 2: Item Popularity ----
+        st.markdown("---")
+        st.subheader("Item Popularity")
 
         c1, c2, c3 = st.columns([1.1, 1.9, 1.5])
         with c1:
@@ -1170,21 +1180,21 @@ class UserInterface:
                 "Ranking",
                 options=["Top 10", "Bottom 10"],
                 horizontal=True,
-                key="ip_ranking",
+                key="ia_pop_ranking",
             )
         with c2:
             metric_choice = st.radio(
                 "Frequency Metric",
                 options=["Basket Frequency", "Item Record Frequency"],
                 horizontal=True,
-                key="ip_metric",
+                key="ia_pop_metric",
             )
             st.caption(
                 "Basket Frequency: distinct baskets containing the item. "
                 "Item Record Frequency: total records for the item."
             )
         with c3:
-            keyword_val = st.text_input("Item Keyword (Optional)", key="ip_keyword")
+            pop_keyword_val = st.text_input("Item Keyword (Optional)", key="ia_pop_keyword")
 
         metric_key = (
             "basket_frequency" if metric_choice == "Basket Frequency" else "item_record_frequency"
@@ -1192,101 +1202,138 @@ class UserInterface:
         ranking_key = "top" if ranking_choice == "Top 10" else "bottom"
 
         try:
-            df = self.analytics.get_item_popularity(
+            pop_df = self.analytics.get_item_popularity(
                 start_date=start_date,
                 end_date=end_date,
                 metric=metric_key,
                 ranking=ranking_key,
                 top_k=self.default_top_k,
-                item_keyword=keyword_val,
+                item_keyword=pop_keyword_val,
             )
-            chart_col, table_col = st.columns([1.35, 1])
-            with chart_col:
-                fig = self.visualisation.plot_bar_chart(
-                    df=df,
-                    x_col=metric_key,
-                    y_col="item_description",
-                    title=f"{ranking_choice} Items by {metric_choice}",
-                    x_label=metric_choice,
-                    y_label="Item Description",
-                    horizontal=True,
-                    annotate_values=True,
-                )
-                st.pyplot(fig, use_container_width=True)
-            with table_col:
-                st.dataframe(
-                    df,
-                    use_container_width=True,
-                    hide_index=True,
-                    column_config={
-                        "item_description": st.column_config.TextColumn("Item Description"),
-                        "basket_frequency": st.column_config.NumberColumn("Basket Freq.", format="%d"),
-                        "item_record_frequency": st.column_config.NumberColumn("Record Freq.", format="%d"),
-                    },
-                )
-                st.download_button(
-                    label="Export CSV",
-                    data=self.exporter.to_csv_bytes(df),
-                    file_name="item_popularity.csv",
-                    mime="text/csv",
-                )
+            fig = self.visualisation.plot_interactive_item_bar(
+                df=pop_df,
+                x_col=metric_key,
+                title=f"{ranking_choice} Items by {metric_choice}",
+                x_label=metric_choice,
+            )
+            chart_event = st.plotly_chart(
+                fig,
+                use_container_width=True,
+                on_select="rerun",
+                selection_mode="points",
+                key=f"ia_popularity_chart_{st.session_state['ia_chart_nonce']}",
+            )
+
+            selected_points = []
+            if hasattr(chart_event, "selection") and chart_event.selection is not None:
+                selected_points = chart_event.selection.get("points", [])
+            elif isinstance(chart_event, dict):
+                selected_points = chart_event.get("selection", {}).get("points", [])
+
+            if selected_points:
+                point = selected_points[0]
+                clicked_item: str | None = None
+                if "customdata" in point and point["customdata"] is not None:
+                    raw_cd = point["customdata"]
+                    clicked_item = str(raw_cd[0] if isinstance(raw_cd, list) else raw_cd).strip()
+                elif "y" in point and point["y"] is not None:
+                    clicked_item = str(point["y"]).strip()
+
+                point_idx = point.get("point_index")
+                current_sig = (point_idx, clicked_item)
+
+                if clicked_item and current_sig != st.session_state["ia_last_bar_selection"]:
+                    st.session_state["ia_last_bar_selection"] = current_sig
+                    st.session_state["ia_repeat_keyword"] = clicked_item
+                    st.rerun()
+            else:
+                st.session_state["ia_last_bar_selection"] = None
         except Exception as exc:
             self.logger.error(f"Item popularity error: {exc}")
             st.error(f"Failed to load item popularity: {exc}")
 
-    # ------------------------------------------------------------------
-    # 8. Item Repeat Purchases
-    # ------------------------------------------------------------------
-    def show_item_repeat_purchases(self) -> None:
-        """Render sortable and paginated member-level item repeat purchase table with >= thresholds."""
-        st.header("Item Repeat Purchases")
-        start_date, end_date = self._render_date_range_filter(
-            key_prefix="irp",
-            default_all_time=True,
-        )
+        # ---- Part 3: Item Repeat Purchases ----
+        st.markdown("---")
+        st.subheader("Item Repeat Purchases")
 
-        f1, f2, f3, f4 = st.columns([1.5, 1.2, 1.2, 0.8])
+        if "ia_repeat_min_rate" not in st.session_state:
+            st.session_state["ia_repeat_min_rate"] = 0.0
+        if "ia_repeat_min_count" not in st.session_state:
+            st.session_state["ia_repeat_min_count"] = 0
+
+        def _clear_repeat_selection() -> None:
+            st.session_state["ia_repeat_keyword"] = ""
+            st.session_state["ia_last_bar_selection"] = None
+            st.session_state["ia_chart_nonce"] += 1
+
+        def _reset_repeat_filters() -> None:
+            st.session_state["ia_repeat_keyword"] = ""
+            st.session_state["ia_repeat_min_rate"] = 0.0
+            st.session_state["ia_repeat_min_count"] = 0
+            st.session_state["ia_last_bar_selection"] = None
+            st.session_state["ia_chart_nonce"] += 1
+
+        f1, f2, f3, f4, f5 = st.columns([1.6, 1.1, 1.1, 0.85, 0.75])
         with f1:
-            keyword_val = st.text_input("Item Keyword", key="irp_keyword")
+            repeat_keyword_val = st.text_input(
+                "Item Keyword",
+                key="ia_repeat_keyword",
+                placeholder="All items (or click a bar above / type keyword)",
+            )
         with f2:
             min_rate_val = st.number_input(
                 "Minimum Repeat Purchase Rate (%)",
                 min_value=0.0,
                 max_value=100.0,
                 step=1.0,
-                value=0.0,
-                key="irp_min_rate",
+                key="ia_repeat_min_rate",
             )
         with f3:
             min_count_val = st.number_input(
                 "Minimum Repeat Purchase Count",
                 min_value=0,
                 step=1,
-                value=0,
-                key="irp_min_count",
+                key="ia_repeat_min_count",
             )
         with f4:
             st.write("")
             st.write("")
-            if st.button("Reset", key="irp_reset"):
-                st.session_state["irp_keyword"] = ""
-                st.session_state["irp_min_rate"] = 0.0
-                st.session_state["irp_min_count"] = 0
-                st.session_state["irp_all_time"] = True
-                st.rerun()
+            st.button(
+                "Clear Selection",
+                key="ia_clear_selection",
+                use_container_width=True,
+                on_click=_clear_repeat_selection,
+            )
+        with f5:
+            st.write("")
+            st.write("")
+            st.button(
+                "Reset",
+                key="ia_repeat_reset",
+                use_container_width=True,
+                on_click=_reset_repeat_filters,
+            )
+
+
+        if repeat_keyword_val.strip():
+            st.caption(f"Filtered to items matching keyword: `{repeat_keyword_val.strip()}`.")
+        else:
+            st.caption("Showing full repeat purchase ranking across all items in the selected date range.")
 
         try:
-            df = self.analytics.get_item_repeat_purchases(
+            rep_df = self.analytics.get_item_repeat_purchases(
                 start_date=start_date,
                 end_date=end_date,
-                item_keyword=keyword_val,
+                item_keyword=repeat_keyword_val,
                 min_repeat_rate=float(min_rate_val),
                 min_repeat_count=int(min_count_val),
             )
-            display_df = df[
+            display_df = rep_df[
                 ["item_description", "repeat_purchase_rate", "repeat_purchase_count"]
             ].copy()
-            page_df, _, _ = self._paginate_dataframe(display_df, key_prefix="irp_table")
+
+            # Sortable table via Streamlit column header click; paginated view below
+            page_df, _, _ = self._paginate_dataframe(display_df, key_prefix="ia_repeat_table")
             st.dataframe(
                 page_df,
                 use_container_width=True,
@@ -1295,7 +1342,7 @@ class UserInterface:
                     "item_description": st.column_config.TextColumn("Item Description"),
                     "repeat_purchase_rate": st.column_config.NumberColumn(
                         "Repeat Purchase Rate (%)",
-                        format="%.2f%%",
+                        format="%.2f",
                     ),
                     "repeat_purchase_count": st.column_config.NumberColumn(
                         "Repeat Purchase Count",
@@ -1312,6 +1359,7 @@ class UserInterface:
         except Exception as exc:
             self.logger.error(f"Item repeat purchases error: {exc}")
             st.error(f"Failed to load repeat purchase metrics: {exc}")
+
 
     # ------------------------------------------------------------------
     # 9. Basket Activity Trends

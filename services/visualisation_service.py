@@ -307,3 +307,81 @@ class VisualisationService:
             clickmode="event+select",
         )
         return fig
+        
+    def plot_interactive_item_bar(
+        self,
+        df: pd.DataFrame,
+        x_col: str,
+        title: str,
+        x_label: str,
+    ) -> go.Figure:
+        """Create an interactive Warwick-purple Plotly horizontal bar chart for item popularity."""
+        fig = go.Figure()
+
+        if df.empty or x_col not in df.columns:
+            fig.add_annotation(
+                text="No item popularity data available for the selected filters.",
+                xref="paper",
+                yref="paper",
+                x=0.5,
+                y=0.5,
+                showarrow=False,
+                font=dict(size=13, color="#6B7280"),
+            )
+            fig.update_layout(
+                title=title,
+                height=320,
+                margin=dict(l=20, r=20, t=45, b=20),
+                plot_bgcolor="white",
+                paper_bgcolor="white",
+            )
+            return fig
+
+        plot_df = df.iloc[::-1].reset_index(drop=True)
+        item_names = plot_df["item_description"].astype(str).tolist()
+        values = plot_df[x_col].tolist()
+
+        fig.add_trace(
+            go.Bar(
+                x=values,
+                y=item_names,
+                orientation="h",
+                customdata=item_names,
+                text=values,
+                textposition="outside",
+                marker=dict(
+                    color=self.PRIMARY_PURPLE,
+                    line=dict(color=self.EDGE_PURPLE, width=0.8),
+                ),
+                hovertemplate=(
+                    "<b>%{y}</b><br>"
+                    f"{x_label}: %{{x}}<br>"
+                    "Click bar to filter repeat purchases<extra></extra>"
+                ),
+            )
+        )
+
+        dynamic_height = max(320, min(620, 32 * len(plot_df) + 100))
+        max_val = max(float(v) for v in values) if values else 1.0
+        fig.update_layout(
+            title=dict(
+                text=f"{title} (Click a bar to filter repeat purchases below)",
+                font=dict(size=15, color="#1F2937"),
+            ),
+            xaxis=dict(
+                title=x_label,
+                range=[0, max_val * 1.15],
+                gridcolor=self.GRID_COLOR,
+                zeroline=False,
+            ),
+            yaxis=dict(
+                title="Item Description",
+                type="category",
+            ),
+            height=dynamic_height,
+            margin=dict(l=20, r=30, t=48, b=35),
+            plot_bgcolor="white",
+            paper_bgcolor="white",
+            clickmode="event+select",
+        )
+        return fig
