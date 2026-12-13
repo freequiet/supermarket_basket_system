@@ -1,12 +1,11 @@
-"""Repository for transactional batch imports, CRUD operations, and basket queries."""
+"""Repository encapsulating transactional writes, CRUD operations, and record/basket queries."""
 
 from __future__ import annotations
 
-import sqlite3
+import re
 from typing import Any
 
 import pandas as pd
-import re
 
 from database.database_manager import DatabaseManager
 
@@ -16,20 +15,56 @@ class DuplicateFileImportError(Exception):
 
 
 class BasketRepository:
-    """Encapsulates SQLite persistence for baskets, purchase records, and import history."""
+    """Provides atomic database operations for baskets, purchase records, and import history."""
 
     def __init__(self, db_manager: DatabaseManager) -> None:
         self.db_manager = db_manager
         self.db_manager.create_tables()
 
+    @staticmethod
+    def _normalize_item(item_description: str) -> str:
+        return re.sub(r"\s+", " ", str(item_description).strip()).lower()
+
     def is_file_already_imported(self, file_hash: str) -> bool:
-        """Check whether a given file SHA-256 hash is already recorded in import_history."""
+        """Return True if a file with the given SHA-256 hash is already recorded in import_history."""
+        if not file_hash:
+            return False
         with self.db_manager.connect() as conn:
             row = conn.execute(
-                "SELECT 1 FROM import_history WHERE file_hash = ? LIMIT 1;",
+                "SELECT 1 FROM import_history WHERE file_hash = ? LIMIT 1",
                 (file_hash,),
             ).fetchone()
-            return row is not None
+        return row is not None
+
+    def _get_or_create_basket(
+        self,
+        conn: Any,
+        member_id: int,
+        purchase_date: str,
+    ) -> tuple[int, bool]:
+        """Get existing basket_id for (member_id, purchase_date) or insert a new one.
+
+        Returns (basket_id, created_new).
+        """
+        existing = conn.execute(
+            """
+            SELECT basket_id
+            FROM baskets
+            WHERE member_id = ? AND purchase_date = ?
+            """,
+            (member_id, purchase_date),
+        ).fetchone()
+        if existing is not None:
+            return int(existing["basket_id"]), False
+
+        cursor = conn.execute(
+            """
+            INSERT INTO baskets (member_id, purchase_date)
+            VALUES (?, ?)
+            """,
+            (member_id, purchase_date),
+        )
+        return int(cursor.lastrowid), True
 
     def import_cleaned_records(
         self,
@@ -37,106 +72,168 @@ class BasketRepository:
         file_name: str,
         file_hash: str,
     ) -> dict[str, int]:
-        """Atomically import cleaned records: import_history -> baskets -> purchase_records."""
-        if self.is_file_already_imported(file_hash):
-            raise DuplicateFileImportError(
-                f"File '{file_name}' (hash: {file_hash[:12]}...) has already been imported."
-            )
+        """Atomically import cleaned records and record file hash to prevent duplicate imports."""
+        new_baskets_created = 0
+        imported_records = 0
 
-        with self.db_manager.transaction() as conn:
-            cur = conn.execute(
-                "INSERT INTO import_history (file_name, file_hash) VALUES (?, ?);",
-                (file_name, file_hash),
-            )
-            import_id = int(cur.lastrowid)
-
-            existing_rows = conn.execute(
-                "SELECT basket_id, member_id, purchase_date FROM baskets;"
-            ).fetchall()
-            basket_map: dict[tuple[int, str], int] = {
-                (int(r["member_id"]), str(r["purchase_date"])): int(r["basket_id"])
-                for r in existing_rows
-            }
-
-            new_baskets_created = 0
-            records_to_insert: list[tuple[int, str, int]] = []
-
-            for row in cleaned_df.itertuples(index=False):
-                member_id = int(row.member_id)
-                purchase_date = str(row.purchase_date)
-                item_description = str(row.item_description)
-                key = (member_id, purchase_date)
-
-                basket_id = basket_map.get(key)
-                if basket_id is None:
-                    b_cur = conn.execute(
-                        "INSERT INTO baskets (member_id, purchase_date) VALUES (?, ?);",
-                        (member_id, purchase_date),
-                    )
-                    basket_id = int(b_cur.lastrowid)
-                    basket_map[key] = basket_id
-                    new_baskets_created += 1
-
-                records_to_insert.append((basket_id, item_description, import_id))
-
-            if records_to_insert:
-                conn.executemany(
-                    """
-                    INSERT INTO purchase_records (basket_id, item_description, import_id)
-                    VALUES (?, ?, ?);
-                    """,
-                    records_to_insert,
+        with self.db_manager.connect() as conn:
+            existing_hash = conn.execute(
+                "SELECT 1 FROM import_history WHERE file_hash = ?",
+                (file_hash,),
+            ).fetchone()
+            if existing_hash is not None:
+                raise DuplicateFileImportError(
+                    "This file has already been imported. Please select another file."
                 )
 
-            return {
-                "import_id": import_id,
-                "imported_records": len(records_to_insert),
-                "new_baskets_created": new_baskets_created,
-            }
+            if not cleaned_df.empty:
+                for row in cleaned_df.itertuples(index=False):
+                    member_id = int(row.member_id)
+                    purchase_date = str(row.purchase_date)
+                    item_desc = self._normalize_item(str(row.item_description))
+                    if not item_desc:
+                        continue
+
+                    basket_id, created_new = self._get_or_create_basket(
+                        conn=conn,
+                        member_id=member_id,
+                        purchase_date=purchase_date,
+                    )
+                    if created_new:
+                        new_baskets_created += 1
+
+                    conn.execute(
+                        """
+                        INSERT INTO purchase_records (basket_id, item_description)
+                        VALUES (?, ?)
+                        """,
+                        (basket_id, item_desc),
+                    )
+                    imported_records += 1
+
+            conn.execute(
+                """
+                INSERT INTO import_history (file_name, file_hash)
+                VALUES (?, ?)
+                """,
+                (file_name, file_hash),
+            )
+
+        return {
+            "imported_records": imported_records,
+            "new_baskets_created": new_baskets_created,
+        }
 
     def create_record(
         self,
         member_id: int,
         purchase_date: str,
         item_description: str,
-    ) -> dict[str, int]:
-        """Create a single purchase record, finding or creating its basket with import_id=NULL."""
-        normalized_item =  re.sub(r"\s+", " ", str(item_description).strip()).lower()
-        if not normalized_item:
+    ) -> dict[str, int | str]:
+        """Create a single purchase record, auto-creating/reusing the (member_id, purchase_date) basket."""
+        norm_item = self._normalize_item(item_description)
+        if not norm_item:
             raise ValueError("Item description cannot be empty.")
 
-        with self.db_manager.transaction() as conn:
-            existing = conn.execute(
-                """
-                SELECT basket_id FROM baskets
-                WHERE member_id = ? AND purchase_date = ?;
-                """,
-                (member_id, purchase_date),
-            ).fetchone()
-
-            if existing is not None:
-                basket_id = int(existing["basket_id"])
-            else:
-                cur = conn.execute(
-                    """
-                    INSERT INTO baskets (member_id, purchase_date)
-                    VALUES (?, ?);
-                    """,
-                    (member_id, purchase_date),
-                )
-                basket_id = int(cur.lastrowid)
-
-            rec_cur = conn.execute(
-                """
-                INSERT INTO purchase_records (basket_id, item_description, import_id)
-                VALUES (?, ?, NULL);
-                """,
-                (basket_id, normalized_item),
+        with self.db_manager.connect() as conn:
+            basket_id, _ = self._get_or_create_basket(
+                conn=conn,
+                member_id=int(member_id),
+                purchase_date=str(purchase_date),
             )
+            cursor = conn.execute(
+                """
+                INSERT INTO purchase_records (basket_id, item_description)
+                VALUES (?, ?)
+                """,
+                (basket_id, norm_item),
+            )
+            record_id = int(cursor.lastrowid)
+
+        return {
+            "record_id": record_id,
+            "basket_id": basket_id,
+            "member_id": int(member_id),
+            "purchase_date": str(purchase_date),
+            "item_description": norm_item,
+        }
+
+    def update_record_item(self, record_id: int, new_item_description: str) -> bool:
+        """Update only item_description (normalized) for a given record_id."""
+        normalized = self._normalize_item(new_item_description)
+        if not normalized:
+            raise ValueError("Updated item description cannot be empty.")
+
+        with self.db_manager.connect() as conn:
+            cursor = conn.execute(
+                """
+                UPDATE purchase_records
+                SET item_description = ?
+                WHERE record_id = ?
+                """,
+                (normalized, int(record_id)),
+            )
+            return cursor.rowcount > 0
+
+    def delete_record(self, record_id: int) -> dict[str, int | bool]:
+        """Delete a purchase record; if its parent basket becomes empty, delete that basket too."""
+        with self.db_manager.connect() as conn:
+            row = conn.execute(
+                "SELECT basket_id FROM purchase_records WHERE record_id = ?",
+                (int(record_id),),
+            ).fetchone()
+            if row is None:
+                return {"deleted": False, "basket_id": -1, "basket_deleted": False}
+
+            basket_id = int(row["basket_id"])
+            conn.execute(
+                "DELETE FROM purchase_records WHERE record_id = ?",
+                (int(record_id),),
+            )
+
+            remaining = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM purchase_records WHERE basket_id = ?",
+                (basket_id,),
+            ).fetchone()
+            basket_deleted = False
+            if remaining is not None and int(remaining["cnt"]) == 0:
+                conn.execute(
+                    "DELETE FROM baskets WHERE basket_id = ?",
+                    (basket_id,),
+                )
+                basket_deleted = True
+
             return {
-                "record_id": int(rec_cur.lastrowid),
+                "deleted": True,
                 "basket_id": basket_id,
+                "basket_deleted": basket_deleted,
             }
+
+    def delete_basket(self, basket_id: int) -> dict[str, int | bool]:
+        """Delete an entire basket and all purchase records inside it atomically."""
+        with self.db_manager.connect() as conn:
+            basket_row = conn.execute(
+                "SELECT basket_id FROM baskets WHERE basket_id = ?",
+                (int(basket_id),),
+            ).fetchone()
+            if basket_row is None:
+                return {"deleted": False, "records_deleted": 0}
+
+            cnt_row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM purchase_records WHERE basket_id = ?",
+                (int(basket_id),),
+            ).fetchone()
+            records_count = int(cnt_row["cnt"]) if cnt_row is not None else 0
+
+            conn.execute(
+                "DELETE FROM purchase_records WHERE basket_id = ?",
+                (int(basket_id),),
+            )
+            conn.execute(
+                "DELETE FROM baskets WHERE basket_id = ?",
+                (int(basket_id),),
+            )
+            return {"deleted": True, "records_deleted": records_count}
 
     def search_records(
         self,
@@ -147,181 +244,56 @@ class BasketRepository:
         min_basket_size: int | None = None,
         max_basket_size: int | None = None,
     ) -> list[dict[str, Any]]:
-        """Search purchase records with AND filters including basket size bounds."""
-        where_clauses: list[str] = []
-        params: list[Any] = []
-
-        if member_id is not None:
-            where_clauses.append("b.member_id = ?")
-            params.append(member_id)
-
-        if item_keyword and item_keyword.strip():
-            where_clauses.append("LOWER(pr.item_description) LIKE ?")
-            params.append(f"%{item_keyword.strip().lower()}%")
-
-        if start_date:
-            where_clauses.append("b.purchase_date >= ?")
-            params.append(start_date)
-
-        if end_date:
-            where_clauses.append("b.purchase_date <= ?")
-            params.append(end_date)
-
-        having_clauses: list[str] = []
-        having_params: list[Any] = []
-        if min_basket_size is not None:
-            having_clauses.append("COUNT(*) OVER (PARTITION BY b.basket_id) >= ?")
-            having_params.append(min_basket_size)
-        if max_basket_size is not None:
-            having_clauses.append("COUNT(*) OVER (PARTITION BY b.basket_id) <= ?")
-            having_params.append(max_basket_size)
-
+        """Query purchase records ordered by purchase_date, member_id, and record_id (ASC)."""
         sql = """
-        WITH basket_counts AS (
             SELECT
                 pr.record_id,
-                pr.basket_id,
+                b.basket_id,
                 b.member_id,
                 b.purchase_date,
                 pr.item_description,
-                COUNT(*) OVER (PARTITION BY pr.basket_id) AS basket_size
-            FROM purchase_records AS pr
-            JOIN baskets AS b
-                ON pr.basket_id = b.basket_id
-        )
-        SELECT
-            record_id,
-            basket_id,
-            member_id,
-            purchase_date,
-            item_description,
-            basket_size
-        FROM basket_counts
+                bs.basket_size
+            FROM purchase_records pr
+            JOIN baskets b ON pr.basket_id = b.basket_id
+            JOIN (
+                SELECT basket_id, COUNT(*) AS basket_size
+                FROM purchase_records
+                GROUP BY basket_id
+            ) bs ON b.basket_id = bs.basket_id
+            WHERE 1=1
         """
-        outer_clauses: list[str] = []
-        outer_params: list[Any] = []
+        params: list[Any] = []
 
-        # Apply row-level filters inside/after CTE cleanly
-        base_conditions: list[str] = []
-        base_params: list[Any] = []
         if member_id is not None:
-            base_conditions.append("b.member_id = ?")
-            base_params.append(member_id)
+            sql += " AND b.member_id = ?"
+            params.append(int(member_id))
+
         if item_keyword and item_keyword.strip():
-            base_conditions.append("LOWER(pr.item_description) LIKE ?")
-            base_params.append(f"%{item_keyword.strip().lower()}%")
+            norm_kw = self._normalize_item(item_keyword)
+            sql += " AND pr.item_description LIKE ?"
+            params.append(f"%{norm_kw}%")
+
         if start_date:
-            base_conditions.append("b.purchase_date >= ?")
-            base_params.append(start_date)
+            sql += " AND b.purchase_date >= ?"
+            params.append(start_date)
+
         if end_date:
-            base_conditions.append("b.purchase_date <= ?")
-            base_params.append(end_date)
+            sql += " AND b.purchase_date <= ?"
+            params.append(end_date)
 
-        where_sql = f"WHERE {' AND '.join(base_conditions)}" if base_conditions else ""
-
-        size_conditions: list[str] = []
         if min_basket_size is not None:
-            size_conditions.append("basket_size >= ?")
-            outer_params.append(min_basket_size)
+            sql += " AND bs.basket_size >= ?"
+            params.append(int(min_basket_size))
+
         if max_basket_size is not None:
-            size_conditions.append("basket_size <= ?")
-            outer_params.append(max_basket_size)
+            sql += " AND bs.basket_size <= ?"
+            params.append(int(max_basket_size))
 
-        outer_where_sql = f"WHERE {' AND '.join(size_conditions)}" if size_conditions else ""
+        sql += " ORDER BY b.purchase_date ASC, b.member_id ASC, pr.record_id ASC"
 
-        # Compute true basket_size per basket_id so filtering by basket_size reflects actual basket size
-        query = f"""
-        WITH true_basket_sizes AS (
-            SELECT basket_id, COUNT(*) AS basket_size
-            FROM purchase_records
-            GROUP BY basket_id
-        )
-        SELECT
-            pr.record_id,
-            pr.basket_id,
-            b.member_id,
-            b.purchase_date,
-            pr.item_description,
-            tbs.basket_size
-        FROM purchase_records AS pr
-        JOIN baskets AS b
-            ON pr.basket_id = b.basket_id
-        JOIN true_basket_sizes AS tbs
-            ON pr.basket_id = tbs.basket_id
-        {where_sql}
-        {('AND ' + ' AND '.join(size_conditions)) if (where_sql and size_conditions) else outer_where_sql}
-        ORDER BY b.purchase_date DESC, pr.basket_id DESC, pr.record_id ASC;
-        """
-
-        all_params = base_params + outer_params
         with self.db_manager.connect() as conn:
-            rows = conn.execute(query, all_params).fetchall()
+            rows = conn.execute(sql, params).fetchall()
             return [dict(r) for r in rows]
-
-    def update_record_item(self, record_id: int, new_item_description: str) -> bool:
-        """Update only item_description (normalized) for a given record_id."""
-        normalized = re.sub(r"\s+", " ", str(new_item_description).strip()).lower()
-        if not normalized:
-            raise ValueError("Updated item description cannot be empty.")
-
-        with self.db_manager.transaction() as conn:
-            cur = conn.execute(
-                """
-                UPDATE purchase_records
-                SET item_description = ?
-                WHERE record_id = ?;
-                """,
-                (normalized, record_id),
-            )
-            return cur.rowcount > 0
-
-    def delete_record(self, record_id: int) -> dict[str, Any]:
-        """Delete a purchase record and remove its parent basket if no records remain."""
-        with self.db_manager.transaction() as conn:
-            rec = conn.execute(
-                "SELECT record_id, basket_id FROM purchase_records WHERE record_id = ?;",
-                (record_id,),
-            ).fetchone()
-            if rec is None:
-                return {"deleted": False, "basket_deleted": False, "basket_id": None}
-
-            basket_id = int(rec["basket_id"])
-            conn.execute("DELETE FROM purchase_records WHERE record_id = ?;", (record_id,))
-
-            remaining = conn.execute(
-                "SELECT COUNT(*) AS cnt FROM purchase_records WHERE basket_id = ?;",
-                (basket_id,),
-            ).fetchone()
-            basket_deleted = False
-            if remaining is not None and int(remaining["cnt"]) == 0:
-                conn.execute("DELETE FROM baskets WHERE basket_id = ?;", (basket_id,))
-                basket_deleted = True
-
-            return {
-                "deleted": True,
-                "basket_deleted": basket_deleted,
-                "basket_id": basket_id,
-            }
-
-    def delete_basket(self, basket_id: int) -> dict[str, Any]:
-        """Delete an entire basket and all of its associated purchase records atomically."""
-        with self.db_manager.transaction() as conn:
-            b_row = conn.execute(
-                "SELECT basket_id FROM baskets WHERE basket_id = ?;",
-                (basket_id,),
-            ).fetchone()
-            if b_row is None:
-                return {"deleted": False, "records_deleted": 0}
-
-            rec_cur = conn.execute(
-                "DELETE FROM purchase_records WHERE basket_id = ?;",
-                (basket_id,),
-            )
-            conn.execute("DELETE FROM baskets WHERE basket_id = ?;", (basket_id,))
-            return {
-                "deleted": True,
-                "records_deleted": int(rec_cur.rowcount),
-            }
 
     def search_baskets(
         self,
@@ -333,80 +305,79 @@ class BasketRepository:
         max_basket_size: int | None = None,
         item_keyword: str | None = None,
     ) -> list[dict[str, Any]]:
-        """Search baskets using AND logic across basket ID, member ID, date range, size, and item keyword."""
-        where_clauses: list[str] = []
+        """Query baskets with optional filters (AND semantics) and computed basket_size."""
+        sql = """
+            SELECT
+                b.basket_id,
+                b.member_id,
+                b.purchase_date,
+                COUNT(pr.record_id) AS basket_size
+            FROM baskets b
+            JOIN purchase_records pr ON b.basket_id = pr.basket_id
+            WHERE 1=1
+        """
         params: list[Any] = []
 
         if basket_id is not None:
-            where_clauses.append("b.basket_id = ?")
-            params.append(basket_id)
+            sql += " AND b.basket_id = ?"
+            params.append(int(basket_id))
 
         if member_id is not None:
-            where_clauses.append("b.member_id = ?")
-            params.append(member_id)
+            sql += " AND b.member_id = ?"
+            params.append(int(member_id))
 
         if start_date:
-            where_clauses.append("b.purchase_date >= ?")
+            sql += " AND b.purchase_date >= ?"
             params.append(start_date)
 
         if end_date:
-            where_clauses.append("b.purchase_date <= ?")
+            sql += " AND b.purchase_date <= ?"
             params.append(end_date)
 
         if item_keyword and item_keyword.strip():
-            where_clauses.append(
-                """
-                EXISTS (
-                    SELECT 1 FROM purchase_records AS sub_pr
-                    WHERE sub_pr.basket_id = b.basket_id
-                      AND LOWER(sub_pr.item_description) LIKE ?
+            norm_kw = self._normalize_item(item_keyword)
+            sql += """
+                AND EXISTS (
+                    SELECT 1
+                    FROM purchase_records pr_sub
+                    WHERE pr_sub.basket_id = b.basket_id
+                      AND pr_sub.item_description LIKE ?
                 )
-                """
-            )
-            params.append(f"%{item_keyword.strip().lower()}%")
+            """
+            params.append(f"%{norm_kw}%")
 
-        having_clauses: list[str] = []
-        if min_basket_size is not None:
-            having_clauses.append("COUNT(pr.record_id) >= ?")
-            params.append(min_basket_size)
-
-        if max_basket_size is not None:
-            having_clauses.append("COUNT(pr.record_id) <= ?")
-            params.append(max_basket_size)
-
-        where_sql = f"WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
-        having_sql = f"HAVING {' AND '.join(having_clauses)}" if having_clauses else ""
-
-        query = f"""
-        SELECT
-            b.basket_id,
-            b.member_id,
-            b.purchase_date,
-            COUNT(pr.record_id) AS basket_size
-        FROM baskets AS b
-        JOIN purchase_records AS pr
-            ON b.basket_id = pr.basket_id
-        {where_sql}
-        GROUP BY b.basket_id, b.member_id, b.purchase_date
-        {having_sql}
-        ORDER BY b.purchase_date DESC, b.basket_id DESC;
+        sql += """
+            GROUP BY b.basket_id, b.member_id, b.purchase_date
+            HAVING COUNT(pr.record_id) > 0
         """
 
+        if min_basket_size is not None:
+            sql += " AND COUNT(pr.record_id) >= ?"
+            params.append(int(min_basket_size))
+
+        if max_basket_size is not None:
+            sql += " AND COUNT(pr.record_id) <= ?"
+            params.append(int(max_basket_size))
+
+        sql += " ORDER BY b.purchase_date DESC, b.basket_id DESC"
+
         with self.db_manager.connect() as conn:
-            rows = conn.execute(query, params).fetchall()
+            rows = conn.execute(sql, params).fetchall()
             return [dict(r) for r in rows]
 
     def get_basket_details(self, basket_id: int) -> list[dict[str, Any]]:
-        """Return item breakdown and item counts for a specific basket."""
-        query = """
-        SELECT
-            item_description,
-            COUNT(*) AS item_count
-        FROM purchase_records
-        WHERE basket_id = ?
-        GROUP BY item_description
-        ORDER BY item_count DESC, item_description ASC;
-        """
+        """Return aggregated item counts within a single basket."""
         with self.db_manager.connect() as conn:
-            rows = conn.execute(query, (basket_id,)).fetchall()
+            rows = conn.execute(
+                """
+                SELECT
+                    item_description,
+                    COUNT(*) AS item_count
+                FROM purchase_records
+                WHERE basket_id = ?
+                GROUP BY item_description
+                ORDER BY item_count DESC, item_description ASC
+                """,
+                (int(basket_id),),
+            ).fetchall()
             return [dict(r) for r in rows]

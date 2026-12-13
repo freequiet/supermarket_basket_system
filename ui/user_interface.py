@@ -86,7 +86,6 @@ class UserInterface:
         st.markdown(
             """
             <style>
-            /* KPI Metric Card Styling */
             div[data-testid="stMetric"] {
                 background-color: #FAF7FC;
                 border: 1px solid #E6DCEF;
@@ -98,13 +97,11 @@ class UserInterface:
                 color: #4A235A;
                 font-weight: 600;
             }
-            /* Subtle section divider spacing */
             hr {
                 margin-top: 1.1rem;
                 margin-bottom: 1.1rem;
                 border-color: #ECE4F2;
             }
-            /* Sidebar Brand Header */
             .sidebar-brand {
                 background: linear-gradient(135deg, #5B2C6F 0%, #7D3C98 100%);
                 color: #FFFFFF;
@@ -132,6 +129,18 @@ class UserInterface:
                 margin-top: 10px;
                 margin-bottom: 4px;
             }
+            .dup-alert-box {
+                background-color: #FEF2F2;
+                border: 1px solid #FCA5A5;
+                border-left: 4px solid #DC2626;
+                color: #991B1B;
+                padding: 12px 16px;
+                border-radius: 8px;
+                margin-top: 10px;
+                margin-bottom: 12px;
+                white-space: pre-line;
+                font-weight: 500;
+            }
             </style>
             """,
             unsafe_allow_html=True,
@@ -143,10 +152,14 @@ class UserInterface:
             st.session_state["active_page"] = "Dashboard"
         if "pending_import" not in st.session_state:
             st.session_state["pending_import"] = None
+        if "import_completed_info" not in st.session_state:
+            st.session_state["import_completed_info"] = None
         if "last_import_message" not in st.session_state:
             st.session_state["last_import_message"] = None
         if "selected_assoc_item" not in st.session_state:
             st.session_state["selected_assoc_item"] = None
+        if "prm_selected_record_id" not in st.session_state:
+            st.session_state["prm_selected_record_id"] = None
 
     def _mark_data_changed(self, reason: str) -> None:
         """Invalidate in-memory graph and clear cached analytics/data state after DB writes."""
@@ -325,12 +338,12 @@ class UserInterface:
             self.show_item_associations()
 
     # ------------------------------------------------------------------
-    # 1. Dashboard
+    # 1. Dashboard (Full dataset line chart + table)
     # ------------------------------------------------------------------
     def show_dashboard(self) -> None:
-        """Render four global KPI cards and the 12-month basket activity chart from fresh SQL reads."""
+        """Render four global KPI cards and the full-history monthly basket activity chart & table."""
         st.header("Dashboard")
-        st.caption("Global repository overview and recent 12-month basket activity.")
+        st.caption("Global repository overview and full-history monthly basket activity.")
 
         try:
             kpis = self.analytics.get_dashboard_kpis()
@@ -343,7 +356,7 @@ class UserInterface:
             st.markdown("---")
             monthly_df = self.analytics.get_basket_activity_trends(
                 granularity="monthly",
-                recent_n_months=12,
+                recent_n_months=None,
             )
             chart_col, table_col = st.columns([1.45, 1])
             with chart_col:
@@ -351,13 +364,13 @@ class UserInterface:
                     df=monthly_df,
                     x_col="period",
                     y_col="basket_count",
-                    title="Monthly Basket Activity (Last 12 Active Months)",
+                    title="Monthly Basket Activity (All Data in Database)",
                     x_label="Month",
                     y_label="Number of Baskets",
                 )
                 st.pyplot(fig, use_container_width=True)
             with table_col:
-                st.subheader("Monthly Summary")
+                st.subheader("Monthly Summary (All Data)")
                 st.dataframe(
                     monthly_df,
                     use_container_width=True,
@@ -372,12 +385,35 @@ class UserInterface:
             st.error(f"Failed to load dashboard data: {exc}")
 
     # ------------------------------------------------------------------
-    # 2. Import Data (with inline Import Preview card)
+    # 2. Import Data
     # ------------------------------------------------------------------
     def show_import_data(self) -> None:
-        """Render file upload, cleaning, inline Import Preview confirmation card, and transactional import."""
+        """Render file upload, immediate duplicate check, cleaning preview, and post-import navigation."""
         st.header("Import Data")
-        st.caption("Upload CSV or XLSX transaction files, preview cleaned summaries, and commit atomically.")
+        st.caption("Upload CSV or XLSX transaction files (date format: DD/MM/YYYY), preview cleaned summaries, and import.")
+
+        # If just imported, show completion card + "View Imported Records" CTA instead of re-showing uploader
+        completed_info = st.session_state.get("import_completed_info")
+        if completed_info is not None:
+            with st.container(border=True):
+                st.success(
+                    f"Imported {completed_info['imported_records']:,} records across "
+                    f"{completed_info['new_baskets_created']:,} new baskets from '{completed_info['file_name']}'."
+                )
+                c_btn, c_reset = st.columns([1.4, 1])
+                with c_btn:
+                    if st.button("View Imported Records", type="primary", use_container_width=True):
+                        st.session_state["import_completed_info"] = None
+                        st.session_state["pending_import"] = None
+                        st.session_state["active_page"] = "Purchase Records Management"
+                        st.rerun()
+                with c_reset:
+                    if st.button("Import Another File", use_container_width=True):
+                        st.session_state["import_completed_info"] = None
+                        st.session_state["pending_import"] = None
+                        st.session_state["last_import_message"] = None
+                        st.rerun()
+            return
 
         if st.session_state["last_import_message"]:
             msg_type, msg_text = st.session_state["last_import_message"]
@@ -394,36 +430,52 @@ class UserInterface:
             accept_multiple_files=False,
         )
 
-        if uploaded_file is not None:
-            if st.button("Load & Clean Data", type="primary"):
-                try:
-                    raw_df, file_hash = self.loader.load_from_source(
-                        uploaded_file,
-                        file_name=uploaded_file.name,
-                    )
-                    cleaning_result: CleaningResult = self.cleaner.clean(raw_df)
-                    st.session_state["pending_import"] = {
-                        "file_name": uploaded_file.name,
-                        "file_hash": file_hash,
-                        "cleaning_result": cleaning_result,
-                    }
-                    st.session_state["last_import_message"] = None
-                    st.rerun()
-                except Exception as exc:
-                    self.logger.log_import_failure(uploaded_file.name, str(exc))
-                    st.session_state["pending_import"] = None
-                    st.error(f"Import failed during loading/cleaning: {exc}")
+        if uploaded_file is None:
+            st.session_state["pending_import"] = None
+            return
+
+        file_bytes = uploaded_file.getvalue()
+        file_hash = self.loader.compute_bytes_hash(file_bytes)
+        already_imported = self.repository.is_file_already_imported(file_hash)
+
+        if already_imported:
+            st.session_state["pending_import"] = None
+            st.markdown(
+                '<div class="dup-alert-box">File Already Imported.\r\n'
+                "This file has already been imported into the database. Please select a different file.</div>",
+                unsafe_allow_html=True,
+            )
+            return
+
+        if st.button("Load & Clean Data", type="primary"):
+            try:
+                raw_df, computed_hash = self.loader.load_from_source(
+                    uploaded_file,
+                    file_name=uploaded_file.name,
+                )
+                cleaning_result: CleaningResult = self.cleaner.clean(raw_df)
+                st.session_state["pending_import"] = {
+                    "file_name": uploaded_file.name,
+                    "file_hash": computed_hash,
+                    "cleaning_result": cleaning_result,
+                }
+                st.session_state["last_import_message"] = None
+                st.rerun()
+            except Exception as exc:
+                self.logger.log_import_failure(uploaded_file.name, str(exc))
+                st.session_state["pending_import"] = None
+                st.error(f"Import failed during loading/cleaning: {exc}")
 
         pending = st.session_state.get("pending_import")
-        if pending is not None:
+        if pending is not None and pending.get("file_name") == uploaded_file.name:
             result: CleaningResult = pending["cleaning_result"]
             file_name: str = pending["file_name"]
-            file_hash: str = pending["file_hash"]
+            pending_hash: str = pending["file_hash"]
 
             st.markdown("---")
             with st.container(border=True):
                 st.subheader("Import Preview")
-                st.caption(f"Source file: `{file_name}` | SHA-256: `{file_hash[:16]}...`")
+                st.caption(f"Source file: `{file_name}` | SHA-256: `{pending_hash[:16]}...`")
 
                 m1, m2, m3 = st.columns(3)
                 m1.metric("Total Records", f"{result.total_records:,}")
@@ -432,20 +484,32 @@ class UserInterface:
 
                 m4, m5, m6 = st.columns(3)
                 m4.metric("Unique Members", f"{result.unique_members:,}")
-                m5.metric("Total Baskets", f"{result.total_baskets:,}")
-                m6.metric("Duplicate Records Detected", f"{result.duplicate_records_detected:,}")
+                m5.metric("Unique Baskets in File", f"{result.total_baskets:,}")
+                m6.metric("Additional Duplicate Rows", f"{result.duplicate_records_detected:,}")
+                st.caption(
+                    "Duplicate records are retained, as they may represent multiple purchases "
+                    "of the same item within a basket."
+                )
 
-                st.caption("Cleaned Records Sample (Top 20)")
+                st.caption("Cleaned Data Preview (First 20 Records)")
                 st.dataframe(result.cleaned_df.head(20), use_container_width=True, hide_index=True)
 
                 btn_confirm, btn_cancel = st.columns(2)
                 with btn_confirm:
                     if st.button("Confirm & Import", type="primary", use_container_width=True):
+                        if self.repository.is_file_already_imported(pending_hash):
+                            st.session_state["pending_import"] = None
+                            st.session_state["last_import_message"] = (
+                                "error",
+                                "This file has already been imported. Please select another file.",
+                            )
+                            st.rerun()
+
                         try:
                             import_stats = self.repository.import_cleaned_records(
                                 cleaned_df=result.cleaned_df,
                                 file_name=file_name,
-                                file_hash=file_hash,
+                                file_hash=pending_hash,
                             )
                             self.logger.log_import_success(
                                 file_name=file_name,
@@ -453,15 +517,23 @@ class UserInterface:
                             )
                             self._mark_data_changed(f"Imported file {file_name}")
                             st.session_state["pending_import"] = None
-                            st.session_state["last_import_message"] = (
-                                "success",
-                                f"Imported {import_stats['imported_records']:,} records across "
-                                f"{import_stats['new_baskets_created']:,} new baskets from '{file_name}'.",
-                            )
+                            st.session_state["last_import_message"] = None
+                            st.session_state["import_completed_info"] = {
+                                "file_name": file_name,
+                                "imported_records": import_stats["imported_records"],
+                                "new_baskets_created": import_stats["new_baskets_created"],
+                            }
                             st.rerun()
-                        except DuplicateFileImportError as dup_exc:
-                            self.logger.log_import_failure(file_name, str(dup_exc))
-                            st.session_state["last_import_message"] = ("warning", str(dup_exc))
+                        except DuplicateFileImportError:
+                            self.logger.log_import_failure(
+                                file_name,
+                                "This file has already been imported. Please select another file.",
+                            )
+                            st.session_state["pending_import"] = None
+                            st.session_state["last_import_message"] = (
+                                "error",
+                                "This file has already been imported. Please select another file.",
+                            )
                             st.rerun()
                         except Exception as db_exc:
                             self.logger.log_import_failure(file_name, str(db_exc))
@@ -481,10 +553,10 @@ class UserInterface:
                         st.rerun()
 
     # ------------------------------------------------------------------
-    # 3. Purchase Records Management (CRUD + Full Export)
+    # 3. Purchase Records Management
     # ------------------------------------------------------------------
     def show_purchase_records_management(self) -> None:
-        """Render CRUD operations, filtering, pagination, and full filtered CSV export."""
+        """Render CRUD operations, filtering, pagination, row-linked selection, and full CSV export."""
         st.header("Purchase Records Management")
         st.caption("Create, search, update item descriptions, delete records, and export filtered CSVs.")
 
@@ -549,13 +621,12 @@ class UserInterface:
                 help="Set to 0 for no minimum bound.",
             )
         with f4:
-            max_size_val = st.number_input(
+            max_size_raw = st.text_input(
                 "Maximum Basket Size",
-                min_value=0,
-                step=1,
-                value=0,
+                value="",
+                placeholder="No Maximum",
                 key="prm_max_size",
-                help="Set to 0 for no maximum bound.",
+                help="Leave blank for No Maximum.",
             )
 
         member_id_param: int | None = None
@@ -566,8 +637,15 @@ class UserInterface:
                 return
             member_id_param = parsed_m
 
+        max_size_param: int | None = None
+        if max_size_raw.strip():
+            parsed_max = self.cleaner.parse_member_id(max_size_raw)
+            if parsed_max is None:
+                st.error("Maximum Basket Size must be a positive integer or left blank.")
+                return
+            max_size_param = parsed_max
+
         min_size_param = int(min_size_val) if int(min_size_val) > 0 else None
-        max_size_param = int(max_size_val) if int(max_size_val) > 0 else None
 
         if (
             min_size_param is not None
@@ -604,7 +682,8 @@ class UserInterface:
 
         top_bar_left, top_bar_right = st.columns([3, 1])
         with top_bar_left:
-            st.write(f"Matching records: **{len(full_df):,}**")
+            st.write(f"Matching records: **{len(full_df):,}** "
+                     "(Sorted by Purchase Date ASC, Member ID ASC, Record ID ASC)")
         with top_bar_right:
             csv_bytes = self.exporter.to_csv_bytes(full_df)
             st.download_button(
@@ -616,10 +695,13 @@ class UserInterface:
             )
 
         page_df, _, _ = self._paginate_dataframe(full_df, key_prefix="prm_table")
-        st.dataframe(
+        table_event = st.dataframe(
             page_df,
             use_container_width=True,
             hide_index=True,
+            on_select="rerun",
+            selection_mode="single-row",
+            key="prm_grid_selection",
             column_config={
                 "record_id": st.column_config.NumberColumn("Record ID", format="%d"),
                 "basket_id": st.column_config.NumberColumn("Basket ID", format="%d"),
@@ -630,61 +712,109 @@ class UserInterface:
             },
         )
 
+        # Sync selected row from table into Select Record ID
+        selected_rows = (
+            table_event.selection.rows
+            if hasattr(table_event, "selection") and table_event.selection is not None
+            else []
+        )
+        if selected_rows and not page_df.empty:
+            clicked_idx = selected_rows[0]
+            if 0 <= clicked_idx < len(page_df):
+                clicked_rec_id = int(page_df.iloc[clicked_idx]["record_id"])
+                st.session_state["prm_selected_record_id"] = clicked_rec_id
+                st.session_state["prm_select_id"] = clicked_rec_id
+
         if not full_df.empty:
             st.markdown("---")
             st.subheader("Update or Delete a Record")
             record_ids = full_df["record_id"].astype(int).tolist()
-            selected_rec_id = st.selectbox("Select Record ID", options=record_ids, key="prm_select_id")
+
+            if (
+                st.session_state.get("prm_selected_record_id") not in record_ids
+            ):
+                st.session_state["prm_selected_record_id"] = record_ids[0]
+            if "prm_select_id" not in st.session_state or st.session_state["prm_select_id"] not in record_ids:
+                st.session_state["prm_select_id"] = st.session_state["prm_selected_record_id"]
+
+            selected_rec_id = int(
+                st.selectbox(
+                    "Select Record ID (click a table row above or choose here)",
+                    options=record_ids,
+                    key="prm_select_id",
+                )
+            )
+            st.session_state["prm_selected_record_id"] = selected_rec_id
+
             current_row = full_df[full_df["record_id"] == selected_rec_id].iloc[0]
             old_item_desc = str(current_row["item_description"])
             current_basket_id = int(current_row["basket_id"])
 
+            st.info(
+                f"**Selected Record ID:** `{selected_rec_id}`  |  "
+                f"**Basket ID:** `{current_basket_id}`  |  "
+                f"**Current Item Description:** `{old_item_desc}`"
+            )
+
             u_col, d_col = st.columns([2, 1])
             with u_col:
-                with st.form("update_record_form"):
+                with st.container(border=True):
+                    st.markdown(f"**Current Item Description:** `{old_item_desc}`")
                     updated_item_raw = st.text_input(
                         "New Item Description (only item description can be updated)",
                         value=old_item_desc,
+                        key=f"prm_new_item_{selected_rec_id}",
                     )
-                    if st.form_submit_button("Update Item Description", type="primary"):
-                        norm_new = self.cleaner.normalize_item_name(updated_item_raw)
-                        if not norm_new:
-                            st.error("Updated item description cannot be empty.")
-                        else:
-                            try:
-                                ok = self.repository.update_record_item(
-                                    record_id=int(selected_rec_id),
-                                    new_item_description=norm_new,
-                                )
-                                if ok:
-                                    self.logger.log_record_updated(
-                                        record_id=int(selected_rec_id),
-                                        old_item=old_item_desc,
-                                        new_item=norm_new,
-                                    )
-                                    self._mark_data_changed(
-                                        f"Updated record_id={selected_rec_id}"
-                                    )
-                                    st.success(f"Updated Record #{selected_rec_id} to '{norm_new}'.")
-                                    st.rerun()
-                                else:
-                                    st.warning(f"Record #{selected_rec_id} not found.")
-                            except Exception as exc:
-                                self.logger.error(f"Update record error: {exc}")
-                                st.error(f"Update failed: {exc}")
+                    norm_preview = self.cleaner.normalize_item_name(updated_item_raw)
+                    norm_old = self.cleaner.normalize_item_name(old_item_desc)
+                    is_same_name = norm_preview == norm_old
+                    is_empty = not norm_preview
 
+                    if is_same_name:
+                        st.caption("Update button is disabled because the new item description matches the current one.")
+                    elif is_empty:
+                        st.caption("Update button is disabled because the new item description is empty.")
+
+                    if st.button(
+                        "Update Item Description",
+                        type="primary",
+                        disabled=(is_same_name or is_empty),
+                        key=f"prm_btn_update_{selected_rec_id}",
+                    ):
+                        try:
+                            ok = self.repository.update_record_item(
+                                record_id=selected_rec_id,
+                                new_item_description=norm_preview,
+                            )
+                            if ok:
+                                self.logger.log_record_updated(
+                                    record_id=selected_rec_id,
+                                    old_item=old_item_desc,
+                                    new_item=norm_preview,
+                                )
+                                self._mark_data_changed(f"Updated record_id={selected_rec_id}")
+                                st.success(f"Updated Record #{selected_rec_id} to '{norm_preview}'.")
+                                st.rerun()
+                            else:
+                                st.warning(f"Record #{selected_rec_id} not found.")
+                        except Exception as exc:
+                            self.logger.error(f"Update record error: {exc}")
+                            st.error(f"Update failed: {exc}")
+                        
             with d_col:
-                st.write(f"Target Basket ID: `#{current_basket_id}`")
+                st.warning(
+                    f"You are about to delete Record {selected_rec_id} ({old_item_desc}) from Basket {current_basket_id}."
+                )
                 confirm_del = st.checkbox(
                     "Confirm deletion of this record",
                     key="prm_confirm_delete",
                 )
                 if st.button("Delete Record", type="secondary", disabled=not confirm_del):
                     try:
-                        del_res = self.repository.delete_record(int(selected_rec_id))
+                        del_res = self.repository.delete_record(selected_rec_id)
                         if del_res["deleted"]:
                             self.logger.log_record_deleted(
-                                record_id=int(selected_rec_id),
+                                record_id=selected_rec_id,
                                 basket_id=int(del_res["basket_id"]),
                                 basket_deleted=bool(del_res["basket_deleted"]),
                             )
@@ -1113,7 +1243,7 @@ class UserInterface:
             st.error(f"Failed to load repeat purchase metrics: {exc}")
 
     # ------------------------------------------------------------------
-    # 9. Basket Activity Trends (Dedicated Page)
+    # 9. Basket Activity Trends
     # ------------------------------------------------------------------
     def show_basket_activity_trends(self) -> None:
         """Render compact line chart of basket counts over time with Monthly / Daily toggle."""
@@ -1170,7 +1300,7 @@ class UserInterface:
             st.error(f"Failed to load basket activity trends: {exc}")
 
     # ------------------------------------------------------------------
-    # 10. Basket Size Distribution (Dedicated Page)
+    # 10. Basket Size Distribution
     # ------------------------------------------------------------------
     def show_basket_size_distribution(self) -> None:
         """Render compact discrete histogram of basket sizes with overflow bucket grouping."""
@@ -1229,7 +1359,7 @@ class UserInterface:
             st.error(f"Failed to load basket size distribution: {exc}")
 
     # ------------------------------------------------------------------
-    # 11. Item Associations (Shared Date Range + Left/Right Linked View)
+    # 11. Item Associations
     # ------------------------------------------------------------------
     def show_item_associations(self) -> None:
         """Render shared date filter, Common Item Combinations on left, and Frequently Bought Together on right."""

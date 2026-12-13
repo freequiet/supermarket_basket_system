@@ -1,124 +1,160 @@
-"""Data cleaning and validation module for supermarket basket records."""
+"""Data cleaning and validation module for supermarket transaction records."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
 import re
-from typing import Any
 
 import pandas as pd
 
 
 @dataclass
 class CleaningResult:
-    """Holds cleaned records and summary statistics for Import Preview."""
+    """Summary metrics and cleaned DataFrame produced by DataCleaner."""
 
-    cleaned_df: pd.DataFrame
     total_records: int
     invalid_records_removed: int
     valid_item_records: int
     unique_members: int
     total_baskets: int
     duplicate_records_detected: int
+    cleaned_df: pd.DataFrame
 
 
 class DataCleaner:
-    """Cleans and validates row-level member ID, date, and item description values."""
+    """Cleans, normalizes, and validates raw transaction DataFrames."""
 
-    _MULTI_SPACE_RE = re.compile(r"\s+")
-
-    def __init__(self, date_format: str = "%d-%m-%Y") -> None:
+    def __init__(self, date_format: str = "%d/%m/%Y") -> None:
         self.date_format = date_format
 
-    def normalize_item_name(self, raw_item: Any) -> str:
-        """Strip whitespace, collapse internal whitespace to single spaces, and lowercase."""
-        if raw_item is None or (isinstance(raw_item, float) and pd.isna(raw_item)):
+    @staticmethod
+    def normalize_item_name(raw_item: object) -> str:
+        """Trim whitespace, collapse internal spaces, and lowercase item descriptions."""
+        if raw_item is None or pd.isna(raw_item):
             return ""
-        text = str(raw_item).strip()
-        if not text:
-            return ""
-        collapsed = self._MULTI_SPACE_RE.sub(" ", text)
-        return collapsed.strip().lower()
+        text = re.sub(r"\s+", " ", str(raw_item).strip()).lower()
+        return text
 
-    def parse_member_id(self, raw_member: Any) -> int | None:
-        """Validate that member ID is a non-negative integer string or number."""
-        if raw_member is None or (isinstance(raw_member, float) and pd.isna(raw_member)):
+    @staticmethod
+    def parse_member_id(raw_member: object) -> int | None:
+        """Parse positive integer member IDs; return None if invalid."""
+        if raw_member is None or pd.isna(raw_member):
             return None
+        if isinstance(raw_member, bool):
+            return None
+        if isinstance(raw_member, int):
+            return raw_member if raw_member > 0 else None
+        if isinstance(raw_member, float):
+            if raw_member.is_integer() and raw_member > 0:
+                return int(raw_member)
+            return None
+
         text = str(raw_member).strip()
         if not text:
             return None
-        # Allow integer strings like "1001" (reject floats/non-digits)
-        if not text.isdigit():
+        if re.fullmatch(r"\d+", text):
+            val = int(text)
+            return val if val > 0 else None
+        try:
+            fval = float(text)
+            if fval.is_integer() and fval > 0:
+                return int(fval)
+        except ValueError:
             return None
-        return int(text)
+        return None
 
-    def parse_date(self, raw_date: Any) -> str | None:
-        """Parse and validate date against configured format, returning ISO YYYY-MM-DD."""
-        if raw_date is None or (isinstance(raw_date, float) and pd.isna(raw_date)):
+    def parse_date_to_iso(self, raw_date: object) -> str | None:
+        """Parse date string in configured format (default DD/MM/YYYY) into ISO YYYY-MM-DD."""
+        if raw_date is None or pd.isna(raw_date):
             return None
+        if isinstance(raw_date, pd.Timestamp):
+            if pd.isna(raw_date):
+                return None
+            return raw_date.strftime("%Y-%m-%d")
+
         text = str(raw_date).strip()
         if not text:
             return None
-        try:
-            parsed = datetime.strptime(text, self.date_format)
-            return parsed.strftime("%Y-%m-%d")
-        except ValueError:
-            return None
 
-    def clean(self, df: pd.DataFrame) -> CleaningResult:
-        """Clean records row by row, keep duplicate rows, and generate summary stats."""
-        total_records = len(df)
-        cleaned_rows: list[dict[str, Any]] = []
+        formats_to_try = [self.date_format]
+        if "%d/%m/%Y" not in formats_to_try:
+            formats_to_try.append("%d/%m/%Y")
+        if "%d-%m-%Y" not in formats_to_try:
+            formats_to_try.append("%d-%m-%Y")
+
+        for fmt in formats_to_try:
+            try:
+                parsed = pd.to_datetime(text, format=fmt, errors="raise")
+                return parsed.strftime("%Y-%m-%d")
+            except Exception:
+                continue
+        return None
+
+    def clean(self, raw_df: pd.DataFrame) -> CleaningResult:
+        """Validate and clean raw DataFrame; retain duplicate rows as multiple purchases."""
+        total_records = len(raw_df)
+        if total_records == 0:
+            empty_clean = pd.DataFrame(columns=["member_id", "purchase_date", "item_description"])
+            return CleaningResult(
+                total_records=0,
+                invalid_records_removed=0,
+                valid_item_records=0,
+                unique_members=0,
+                total_baskets=0,
+                duplicate_records_detected=0,
+                cleaned_df=empty_clean,
+            )
+
+        member_col = "Member_number" if "Member_number" in raw_df.columns else "member_id"
+        date_col = "Date" if "Date" in raw_df.columns else "purchase_date"
+        item_col = "itemDescription" if "itemDescription" in raw_df.columns else "item_description"
+
+        cleaned_rows: list[dict[str, object]] = []
         invalid_count = 0
 
-        for row in df.itertuples(index=False):
-            raw_member = getattr(row, "Member_number", None)
-            raw_date = getattr(row, "Date", None)
-            raw_item = getattr(row, "itemDescription", None)
+        for _, row in raw_df.iterrows():
+            member_id = self.parse_member_id(row.get(member_col))
+            iso_date = self.parse_date_to_iso(row.get(date_col))
+            item_desc = self.normalize_item_name(row.get(item_col))
 
-            member_id = self.parse_member_id(raw_member)
-            purchase_date = self.parse_date(raw_date)
-            item_description = self.normalize_item_name(raw_item)
-
-            if member_id is None or purchase_date is None or not item_description:
+            if member_id is None or iso_date is None or not item_desc:
                 invalid_count += 1
                 continue
 
             cleaned_rows.append(
                 {
                     "member_id": member_id,
-                    "purchase_date": purchase_date,
-                    "item_description": item_description,
+                    "purchase_date": iso_date,
+                    "item_description": item_desc,
                 }
             )
 
-        if cleaned_rows:
-            cleaned_df = pd.DataFrame(
-                cleaned_rows,
-                columns=["member_id", "purchase_date", "item_description"],
+        if not cleaned_rows:
+            empty_clean = pd.DataFrame(columns=["member_id", "purchase_date", "item_description"])
+            return CleaningResult(
+                total_records=total_records,
+                invalid_records_removed=invalid_count,
+                valid_item_records=0,
+                unique_members=0,
+                total_baskets=0,
+                duplicate_records_detected=0,
+                cleaned_df=empty_clean,
             )
-            # Duplicate rows are retained (treated as multiple purchases of the same item),
-            # while their count is reported for visibility.
-            duplicate_count = int(cleaned_df.duplicated(keep="first").sum())
-            unique_members = int(cleaned_df["member_id"].nunique())
-            total_baskets = int(
-                cleaned_df[["member_id", "purchase_date"]].drop_duplicates().shape[0]
-            )
-        else:
-            cleaned_df = pd.DataFrame(
-                columns=["member_id", "purchase_date", "item_description"]
-            )
-            duplicate_count = 0
-            unique_members = 0
-            total_baskets = 0
+
+        cleaned_df = pd.DataFrame(cleaned_rows)
+        valid_item_records = len(cleaned_df)
+        unique_members = int(cleaned_df["member_id"].nunique())
+        total_baskets = int(
+            cleaned_df[["member_id", "purchase_date"]].drop_duplicates().shape[0]
+        )
+        duplicate_records_detected = int(cleaned_df.duplicated().sum())
 
         return CleaningResult(
-            cleaned_df=cleaned_df,
             total_records=total_records,
             invalid_records_removed=invalid_count,
-            valid_item_records=len(cleaned_df),
+            valid_item_records=valid_item_records,
             unique_members=unique_members,
             total_baskets=total_baskets,
-            duplicate_records_detected=duplicate_count,
+            duplicate_records_detected=duplicate_records_detected,
+            cleaned_df=cleaned_df,
         )
