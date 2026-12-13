@@ -51,12 +51,17 @@ def test_crud_update_delete_empty_basket_and_delete_basket(tmp_path: Path) -> No
     assert r1["basket_id"] == r2["basket_id"]
     basket_id = r1["basket_id"]
 
-    # Update item description (normalized)
+    # Update item description (normalized including collapsing multiple spaces)
     updated = repo.update_record_item(r1["record_id"], "  Red   Apples ")
     assert updated is True
     rows = repo.search_records(member_id=2001)
     items = {row["record_id"]: row["item_description"] for row in rows}
     assert items[r1["record_id"]] == "red apples"
+
+    # Non-existent record update / delete
+    assert repo.update_record_item(999999, "pear") is False
+    missing_del = repo.delete_record(999999)
+    assert missing_del["deleted"] is False
 
     # Delete first record -> basket still has 1 item
     del1 = repo.delete_record(r1["record_id"])
@@ -77,14 +82,27 @@ def test_crud_update_delete_empty_basket_and_delete_basket(tmp_path: Path) -> No
     assert b_del["deleted"] is True
     assert b_del["records_deleted"] == 2
     assert repo.search_records(member_id=2002) == []
+    assert repo.delete_basket(999999)["deleted"] is False
 
 
-def test_basket_search_filters_and_exporter(tmp_path: Path) -> None:
-    """Verify AND filtering by basket size bounds and item keyword plus full CSV export."""
+def test_record_and_basket_search_filters_and_exporter(tmp_path: Path) -> None:
+    """Verify record/basket search filters (including min/max basket size) and CSV export."""
     repo = _build_repo(tmp_path)
     repo.create_record(3001, "2015-05-01", "whole milk")
     repo.create_record(3001, "2015-05-01", "rolls/buns")
     repo.create_record(3002, "2015-05-02", "whole milk")
+
+    rec_filtered = repo.search_records(
+        member_id=3001,
+        item_keyword="milk",
+        start_date="2015-05-01",
+        end_date="2015-05-02",
+        min_basket_size=2,
+        max_basket_size=2,
+    )
+    assert len(rec_filtered) == 1
+    assert rec_filtered[0]["item_description"] == "whole milk"
+    assert rec_filtered[0]["basket_size"] == 2
 
     matched = repo.search_baskets(
         start_date="2015-05-01",
@@ -100,7 +118,11 @@ def test_basket_search_filters_and_exporter(tmp_path: Path) -> None:
     details = repo.get_basket_details(matched[0]["basket_id"])
     assert len(details) == 2
 
-    csv_bytes = ReportExporter().to_csv_bytes(matched)
+    exporter = ReportExporter()
+    csv_bytes = exporter.to_csv_bytes(matched)
     csv_text = csv_bytes.decode("utf-8")
     assert "3001" in csv_text
     assert "3002" not in csv_text
+
+    empty_csv = exporter.to_csv_bytes([])
+    assert empty_csv.strip() == b""

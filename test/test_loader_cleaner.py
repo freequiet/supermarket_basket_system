@@ -36,16 +36,33 @@ def test_config_loader_defaults_and_custom_file(tmp_path: Path) -> None:
 
 
 def test_config_loader_rejects_invalid_values(tmp_path: Path) -> None:
-    """Verify invalid configuration values raise ValueError."""
-    bad_path = tmp_path / "bad_config.json"
-    bad_path.write_text('{"page_size": 0}', encoding="utf-8")
+    """Verify invalid configuration types and values raise ValueError."""
+    bad_page = tmp_path / "bad_page.json"
+    bad_page.write_text('{"page_size": 0}', encoding="utf-8")
     with pytest.raises(ValueError, match="page_size"):
-        ConfigLoader(bad_path).load()
+        ConfigLoader(bad_page).load()
+
+    bad_root = tmp_path / "bad_root.json"
+    bad_root.write_text("[1, 2, 3]", encoding="utf-8")
+    with pytest.raises(ValueError, match="JSON object"):
+        ConfigLoader(bad_root).load()
+
+    bad_top_k = tmp_path / "bad_topk.json"
+    bad_top_k.write_text('{"default_top_k": -1}', encoding="utf-8")
+    with pytest.raises(ValueError, match="default_top_k"):
+        ConfigLoader(bad_top_k).load()
 
 
 def test_data_loader_validation_and_hash(tmp_path: Path) -> None:
     """Verify CSV loading, SHA-256 hashing, and error handling for invalid files."""
     loader = DataLoader()
+
+    # Nonexistent file
+    with pytest.raises(FileNotFoundError):
+        loader.compute_file_hash(tmp_path / "does_not_exist.csv")
+
+    with pytest.raises(FileNotFoundError):
+        loader.load_from_source(tmp_path / "does_not_exist.csv")
 
     # Unsupported extension
     txt_file = tmp_path / "sample.txt"
@@ -58,6 +75,12 @@ def test_data_loader_validation_and_hash(tmp_path: Path) -> None:
     empty_file.write_bytes(b"")
     with pytest.raises(ValueError, match="empty"):
         loader.load_from_source(empty_file)
+
+    # Header only with no rows
+    header_only = tmp_path / "header_only.csv"
+    header_only.write_text("Member_number,Date,itemDescription\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="no data rows"):
+        loader.load_from_source(header_only)
 
     # Missing required column
     bad_cols = tmp_path / "missing_col.csv"
@@ -73,6 +96,11 @@ def test_data_loader_validation_and_hash(tmp_path: Path) -> None:
     assert list(df.columns) == ["Member_number", "Date", "itemDescription"]
     assert len(df) == 1
 
+    csv_path = tmp_path / "on_disk.csv"
+    csv_path.write_bytes(content)
+    loaded_direct = loader.load_csv(csv_path)
+    assert len(loaded_direct) == 1
+
 
 def test_data_cleaner_normalization_validation_and_duplicates() -> None:
     """Verify row cleaning, item normalization, invalid row removal, and duplicate retention."""
@@ -86,8 +114,6 @@ def test_data_cleaner_normalization_validation_and_duplicates() -> None:
     )
 
     result = cleaner.clean(raw_df)
-    # 3 valid rows kept (two identical 'whole milk' rows retained as multiple purchases)
-    # 3 invalid rows removed: non-numeric member ID, Feb 31 invalid date, blank member/item
     assert result.total_records == 6
     assert result.invalid_records_removed == 3
     assert result.valid_item_records == 3
@@ -96,3 +122,17 @@ def test_data_cleaner_normalization_validation_and_duplicates() -> None:
     assert result.duplicate_records_detected == 1
     assert result.cleaned_df["item_description"].tolist() == ["whole milk", "whole milk", "bread"]
     assert result.cleaned_df["purchase_date"].tolist() == ["2015-01-01", "2015-01-01", "2015-01-01"]
+
+    # Empty / all-invalid DataFrame
+    all_invalid = pd.DataFrame(
+        {
+            "Member_number": ["bad"],
+            "Date": ["not-a-date"],
+            "itemDescription": ["   "],
+        }
+    )
+    empty_res = cleaner.clean(all_invalid)
+    assert empty_res.valid_item_records == 0
+    assert empty_res.unique_members == 0
+    assert empty_res.total_baskets == 0
+    assert empty_res.duplicate_records_detected == 0

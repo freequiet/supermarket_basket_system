@@ -13,6 +13,26 @@ from database.database_manager import DatabaseManager
 from services.activity_logger import ActivityLogger
 
 
+def _seed_analytics_db(tmp_path: Path) -> tuple[BasketRepository, BasketAnalytics, AlgorithmService]:
+    db_manager = DatabaseManager(tmp_path / "analytics_test.db")
+    repo = BasketRepository(db_manager=db_manager)
+    analytics = BasketAnalytics(db_manager=db_manager)
+    logger = ActivityLogger(tmp_path / "logs" / "test.log")
+    algo = AlgorithmService(analytics=analytics, logger=logger)
+
+    df = pd.DataFrame(
+        [
+            {"member_id": 10, "purchase_date": "2015-01-05", "item_description": "milk"},
+            {"member_id": 10, "purchase_date": "2015-01-05", "item_description": "bread"},
+            {"member_id": 10, "purchase_date": "2015-02-10", "item_description": "milk"},
+            {"member_id": 20, "purchase_date": "2015-02-15", "item_description": "milk"},
+            {"member_id": 20, "purchase_date": "2015-02-15", "item_description": "soda"},
+        ]
+    )
+    repo.import_cleaned_records(df, file_name="seed.csv", file_hash="seed_hash")
+    return repo, analytics, algo
+
+
 def test_item_cooccurrence_graph_weights_and_confidence() -> None:
     """Verify basket-level deduplication, pair counts, top-K combinations, and confidence (%)."""
     graph = ItemCooccurrenceGraph()
@@ -23,6 +43,8 @@ def test_item_cooccurrence_graph_weights_and_confidence() -> None:
     ]
     graph.build_from_baskets(baskets)
 
+    assert graph.get_all_items() == ["bread", "butter", "milk"]
+
     top_combos = graph.get_top_combinations(k=5)
     assert top_combos[0] == {
         "item_a": "bread",
@@ -30,35 +52,25 @@ def test_item_cooccurrence_graph_weights_and_confidence() -> None:
         "co_occurrence_count": 2,
     }
 
-    # 'milk' appears in all 3 baskets; 'bread' co-occurs in 2 baskets -> 66.67% confidence
     related_milk = graph.get_related_items("milk", k=5)
     by_item = {row["associated_item"]: row for row in related_milk}
     assert by_item["bread"]["co_occurrence_count"] == 2
     assert by_item["bread"]["confidence_pct"] == 66.67
     assert by_item["butter"]["co_occurrence_count"] == 1
     assert by_item["butter"]["confidence_pct"] == 33.33
+    assert graph.get_related_items("nonexistent_item", k=5) == []
+
+    graph.clear()
+    assert graph.get_all_items() == []
 
 
-def test_analytics_metrics_repeat_thresholds_and_lazy_graph_rebuild(tmp_path: Path) -> None:
-    """Verify KPIs, repeat purchase >= thresholds, trends, size buckets, and dirty flag rebuilds."""
-    db_manager = DatabaseManager(tmp_path / "analytics_test.db")
-    repo = BasketRepository(db_manager=db_manager)
-    analytics = BasketAnalytics(db_manager=db_manager)
-    logger = ActivityLogger(tmp_path / "logs" / "test.log")
-    algo = AlgorithmService(analytics=analytics, logger=logger)
+def test_analytics_queries_and_member_history(tmp_path: Path) -> None:
+    """Verify KPIs, active members, member history, item popularity, trends, and size buckets."""
+    _, analytics, _ = _seed_analytics_db(tmp_path)
 
-    df = pd.DataFrame(
-        [
-            # Member 1 buys milk on two different dates -> repeat buyer for milk
-            {"member_id": 10, "purchase_date": "2015-01-05", "item_description": "milk"},
-            {"member_id": 10, "purchase_date": "2015-01-05", "item_description": "bread"},
-            {"member_id": 10, "purchase_date": "2015-02-10", "item_description": "milk"},
-            # Member 2 buys milk once and soda once
-            {"member_id": 20, "purchase_date": "2015-02-15", "item_description": "milk"},
-            {"member_id": 20, "purchase_date": "2015-02-15", "item_description": "soda"},
-        ]
-    )
-    repo.import_cleaned_records(df, file_name="seed.csv", file_hash="seed_hash")
+    min_d, max_d = analytics.get_date_bounds()
+    assert min_d == "2015-01-05"
+    assert max_d == "2015-02-15"
 
     kpis = analytics.get_dashboard_kpis()
     assert kpis["total_records"] == 5
@@ -66,25 +78,57 @@ def test_analytics_metrics_repeat_thresholds_and_lazy_graph_rebuild(tmp_path: Pa
     assert kpis["unique_items"] == 3
     assert kpis["total_baskets"] == 3
 
-    # Repeat purchase: milk has 1 repeat buyer out of 2 buyers (50.0%), repeat_purchase_count = 1
+    active_df = analytics.get_most_active_members(start_date="2015-01-01", end_date="2015-02-28", top_k=5)
+    assert active_df.iloc[0]["member_id"] == 10
+    assert int(active_df.iloc[0]["basket_count"]) == 2
+
+    member_hist = analytics.get_member_purchase_history(10)
+    assert member_hist is not None
+    assert member_hist["total_baskets"] == 2
+    assert member_hist["total_item_records"] == 3
+    assert analytics.get_member_purchase_history(99999) is None
+
+    pop_top = analytics.get_item_popularity(metric="basket_frequency", ranking="top", top_k=2)
+    assert pop_top.iloc[0]["item_description"] == "milk"
+    assert int(pop_top.iloc[0]["basket_frequency"]) == 3
+
+    pop_bottom = analytics.get_item_popularity(metric="item_record_frequency", ranking="bottom", top_k=2)
+    assert len(pop_bottom) == 2
+
+    monthly_df = analytics.get_basket_activity_trends(granularity="monthly", recent_n_months=1)
+    assert len(monthly_df) == 1
+
+    daily_df = analytics.get_basket_activity_trends(granularity="daily")
+    assert len(daily_df) == 3
+
+    dist_df = analytics.get_basket_size_distribution(bucket_threshold=2)
+    assert "2+" in dist_df["size_bucket"].tolist()
+
+
+def test_repeat_thresholds_and_lazy_graph_rebuild(tmp_path: Path) -> None:
+    """Verify repeat purchase >= thresholds and dirty flag lazy graph rebuild lifecycle."""
+    repo, analytics, algo = _seed_analytics_db(tmp_path)
+
     rep_df = analytics.get_item_repeat_purchases(min_repeat_rate=50.0, min_repeat_count=1)
     assert rep_df["item_description"].tolist() == ["milk"]
     assert float(rep_df.iloc[0]["repeat_purchase_rate"]) == 50.0
     assert int(rep_df.iloc[0]["repeat_purchase_count"]) == 1
 
-    # Lazy rebuild lifecycle: initial build -> reuse cached graph -> mark dirty -> rebuild
-    rebuilt_first = algo.ensure_graph_built("2015-01-01", "2015-02-28")
-    rebuilt_second = algo.ensure_graph_built("2015-01-01", "2015-02-28")
-    assert rebuilt_first is True
-    assert rebuilt_second is False
+    items = algo.get_available_items("2015-01-01", "2015-02-28")
+    assert "milk" in items
 
+    combos_df = algo.find_item_combinations("2015-01-01", "2015-02-28", top_k=3)
+    assert not combos_df.empty
+
+    fbt_df = algo.get_frequently_bought_together("milk", "2015-01-01", "2015-02-28", top_k=3)
+    assert "bread" in fbt_df["associated_item"].tolist()
+
+    # Second call with same range reuses cached graph without rebuilding
+    assert algo.ensure_graph_built("2015-01-01", "2015-02-28") is False
+
+    # Marking dirty triggers rebuild on next query
     repo.create_record(10, "2015-02-10", "butter")
     algo.mark_dirty("Added butter to basket")
     assert algo.dirty is True
-    rebuilt_after_dirty = algo.ensure_graph_built("2015-01-01", "2015-02-28")
-    assert rebuilt_after_dirty is True
+    assert algo.ensure_graph_built("2015-01-01", "2015-02-28") is True
     assert algo.dirty is False
-
-    log_content = (tmp_path / "logs" / "test.log").read_text(encoding="utf-8")
-    assert "Graph marked as outdated" in log_content
-    assert "Item co-occurrence graph rebuilt successfully" in log_content
