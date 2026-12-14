@@ -22,9 +22,9 @@ def test_import_basket_grouping_and_duplicate_file_blocking(tmp_path: Path) -> N
     repo = _build_repo(tmp_path)
     cleaned_df = pd.DataFrame(
         [
-            {"member_id": 1001, "purchase_date": "2015-01-01", "item_description": "whole milk"},
-            {"member_id": 1001, "purchase_date": "2015-01-01", "item_description": "bread"},
-            {"member_id": 1001, "purchase_date": "2015-01-02", "item_description": "yogurt"},
+            {"member_id": 1001, "purchase_date": "01/01/2015", "item_description": "whole milk"},
+            {"member_id": 1001, "purchase_date": "01/01/2015", "item_description": "bread"},
+            {"member_id": 1001, "purchase_date": "02/01/2015", "item_description": "yogurt"},
         ]
     )
 
@@ -38,16 +38,16 @@ def test_import_basket_grouping_and_duplicate_file_blocking(tmp_path: Path) -> N
     baskets = repo.search_baskets(member_id=1001)
     assert len(baskets) == 2
     sizes_by_date = {b["purchase_date"]: b["basket_size"] for b in baskets}
-    assert sizes_by_date["2015-01-01"] == 2
-    assert sizes_by_date["2015-01-02"] == 1
+    assert sizes_by_date["01/01/2015"] == 2
+    assert sizes_by_date["02/01/2015"] == 1
 
 
 def test_crud_update_delete_empty_basket_and_delete_basket(tmp_path: Path) -> None:
     """Verify create, update item_description, delete last record removing empty basket, and delete basket."""
     repo = _build_repo(tmp_path)
 
-    r1 = repo.create_record(member_id=2001, purchase_date="2015-03-10", item_description="Apples")
-    r2 = repo.create_record(member_id=2001, purchase_date="2015-03-10", item_description="Bananas")
+    r1 = repo.create_record(member_id=2001, purchase_date="10/03/2015", item_description="Apples")
+    r2 = repo.create_record(member_id=2001, purchase_date="10/03/2015", item_description="Bananas")
     assert r1["basket_id"] == r2["basket_id"]
     basket_id = r1["basket_id"]
 
@@ -75,8 +75,8 @@ def test_crud_update_delete_empty_basket_and_delete_basket(tmp_path: Path) -> No
     assert repo.search_baskets(basket_id=basket_id) == []
 
     # Create another basket and delete the entire basket
-    r3 = repo.create_record(member_id=2002, purchase_date="2015-04-01", item_description="milk")
-    r4 = repo.create_record(member_id=2002, purchase_date="2015-04-01", item_description="eggs")
+    r3 = repo.create_record(member_id=2002, purchase_date="01/04/2015", item_description="milk")
+    r4 = repo.create_record(member_id=2002, purchase_date="01/04/2015", item_description="eggs")
     assert r3["basket_id"] == r4["basket_id"]
     b_del = repo.delete_basket(r3["basket_id"])
     assert b_del["deleted"] is True
@@ -88,15 +88,15 @@ def test_crud_update_delete_empty_basket_and_delete_basket(tmp_path: Path) -> No
 def test_record_and_basket_search_filters_and_exporter(tmp_path: Path) -> None:
     """Verify record/basket search filters (including min/max basket size) and CSV export."""
     repo = _build_repo(tmp_path)
-    repo.create_record(3001, "2015-05-01", "whole milk")
-    repo.create_record(3001, "2015-05-01", "rolls/buns")
-    repo.create_record(3002, "2015-05-02", "whole milk")
+    repo.create_record(3001, "01/05/2015", "whole milk")
+    repo.create_record(3001, "01/05/2015", "rolls/buns")
+    repo.create_record(3002, "02/05/2015", "whole milk")
 
     rec_filtered = repo.search_records(
         member_id=3001,
         item_keyword="milk",
-        start_date="2015-05-01",
-        end_date="2015-05-02",
+        start_date="01/05/2015",
+        end_date="02/05/2015",
         min_basket_size=2,
         max_basket_size=2,
     )
@@ -105,8 +105,8 @@ def test_record_and_basket_search_filters_and_exporter(tmp_path: Path) -> None:
     assert rec_filtered[0]["basket_size"] == 2
 
     matched = repo.search_baskets(
-        start_date="2015-05-01",
-        end_date="2015-05-02",
+        start_date="01/05/2015",
+        end_date="02/05/2015",
         min_basket_size=2,
         max_basket_size=3,
         item_keyword="milk",

@@ -22,11 +22,11 @@ def _seed_analytics_db(tmp_path: Path) -> tuple[BasketRepository, BasketAnalytic
 
     df = pd.DataFrame(
         [
-            {"member_id": 10, "purchase_date": "2015-01-05", "item_description": "milk"},
-            {"member_id": 10, "purchase_date": "2015-01-05", "item_description": "bread"},
-            {"member_id": 10, "purchase_date": "2015-02-10", "item_description": "milk"},
-            {"member_id": 20, "purchase_date": "2015-02-15", "item_description": "milk"},
-            {"member_id": 20, "purchase_date": "2015-02-15", "item_description": "soda"},
+            {"member_id": 10, "purchase_date": "05/01/2015", "item_description": "milk"},
+            {"member_id": 10, "purchase_date": "05/01/2015", "item_description": "bread"},
+            {"member_id": 10, "purchase_date": "10/02/2015", "item_description": "milk"},
+            {"member_id": 20, "purchase_date": "15/02/2015", "item_description": "milk"},
+            {"member_id": 20, "purchase_date": "15/02/2015", "item_description": "soda"},
         ]
     )
     repo.import_cleaned_records(df, file_name="seed.csv", file_hash="seed_hash")
@@ -69,8 +69,8 @@ def test_analytics_queries_and_member_history(tmp_path: Path) -> None:
     _, analytics, _ = _seed_analytics_db(tmp_path)
 
     min_d, max_d = analytics.get_date_bounds()
-    assert min_d == "2015-01-05"
-    assert max_d == "2015-02-15"
+    assert min_d == "05/01/2015"
+    assert max_d == "15/02/2015"
 
     kpis = analytics.get_dashboard_kpis()
     assert kpis["total_records"] == 5
@@ -78,7 +78,7 @@ def test_analytics_queries_and_member_history(tmp_path: Path) -> None:
     assert kpis["unique_items"] == 3
     assert kpis["total_baskets"] == 3
 
-    active_df = analytics.get_most_active_members(start_date="2015-01-01", end_date="2015-02-28", top_k=5)
+    active_df = analytics.get_most_active_members(start_date="01/01/2015", end_date="28/02/2015", top_k=5)
     assert active_df.iloc[0]["member_id"] == 10
     assert int(active_df.iloc[0]["basket_count"]) == 2
 
@@ -114,21 +114,21 @@ def test_repeat_thresholds_and_lazy_graph_rebuild(tmp_path: Path) -> None:
     assert float(rep_df.iloc[0]["repeat_purchase_rate"]) == 50.0
     assert int(rep_df.iloc[0]["repeat_purchase_count"]) == 1
 
-    items = algo.get_available_items("2015-01-01", "2015-02-28")
+    items = algo.get_available_items("01/01/2015", "28/02/2015")
     assert "milk" in items
 
-    combos_df = algo.find_item_combinations("2015-01-01", "2015-02-28", top_k=3)
+    combos_df = algo.find_item_combinations("01/01/2015", "28/02/2015", top_k=3)
     assert not combos_df.empty
 
-    fbt_df = algo.get_frequently_bought_together("milk", "2015-01-01", "2015-02-28", top_k=3)
+    fbt_df = algo.get_frequently_bought_together("milk", "01/01/2015", "28/02/2015", top_k=3)
     assert "bread" in fbt_df["associated_item"].tolist()
 
     # Second call with same range reuses cached graph without rebuilding
-    assert algo.ensure_graph_built("2015-01-01", "2015-02-28") is False
+    assert algo.ensure_graph_built("01/01/2015", "28/02/2015") is False
 
     # Marking dirty triggers rebuild on next query
-    repo.create_record(10, "2015-02-10", "butter")
+    repo.create_record(10, "10/02/2015", "butter")
     algo.mark_dirty("Added butter to basket")
     assert algo.dirty is True
-    assert algo.ensure_graph_built("2015-01-01", "2015-02-28") is True
+    assert algo.ensure_graph_built("01/01/2015", "28/02/2015") is True
     assert algo.dirty is False
