@@ -14,7 +14,7 @@ class ConfigLoader:
         "database_path": "supermarket_basket.db",
         "page_size": 20,
         "default_top_k": 10,
-        "date_format": "%d-%m-%Y",
+        "date_format": "%d/%m/%Y",
         "log_file": "logs/activity.log",
     }
 

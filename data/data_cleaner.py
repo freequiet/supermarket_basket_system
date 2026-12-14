@@ -64,13 +64,13 @@ class DataCleaner:
         return None
 
     def parse_date_to_iso(self, raw_date: object) -> str | None:
-        """Parse date string in configured format (default DD/MM/YYYY) into ISO YYYY-MM-DD."""
+        """Parse date string in configured format (default DD/MM/YYYY) into DD/MM/YYYY."""
         if raw_date is None or pd.isna(raw_date):
             return None
         if isinstance(raw_date, pd.Timestamp):
             if pd.isna(raw_date):
                 return None
-            return raw_date.strftime("%Y-%m-%d")
+            return raw_date.strftime("%d/%m/%Y")
 
         text = str(raw_date).strip()
         if not text:
@@ -85,7 +85,7 @@ class DataCleaner:
         for fmt in formats_to_try:
             try:
                 parsed = pd.to_datetime(text, format=fmt, errors="raise")
-                return parsed.strftime("%Y-%m-%d")
+                return parsed.strftime("%d/%m/%Y")
             except Exception:
                 continue
         return None

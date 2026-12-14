@@ -18,14 +18,14 @@ def test_config_loader_defaults_and_custom_file(tmp_path: Path) -> None:
     missing_cfg = ConfigLoader(tmp_path / "nonexistent.json").load()
     assert missing_cfg["page_size"] == 20
     assert missing_cfg["default_top_k"] == 10
-    assert missing_cfg["date_format"] == "%d-%m-%Y"
+    assert missing_cfg["date_format"] == "%d/%m/%Y"
     assert "log_level" not in missing_cfg
     assert "log_file" in missing_cfg
 
     custom_path = tmp_path / "config.json"
     custom_path.write_text(
         '{"database_path": "custom.db", "page_size": 15, "default_top_k": 5, '
-        '"date_format": "%d-%m-%Y", "log_file": "logs/custom.log"}',
+        '"date_format": "%d/%m/%Y", "log_file": "logs/custom.log"}',
         encoding="utf-8",
     )
     loaded = ConfigLoader(custom_path).load()
@@ -66,7 +66,7 @@ def test_data_loader_validation_and_hash(tmp_path: Path) -> None:
 
     # Unsupported extension
     txt_file = tmp_path / "sample.txt"
-    txt_file.write_text("Member_number,Date,itemDescription\n1,01-01-2015,milk\n", encoding="utf-8")
+    txt_file.write_text("Member_number,Date,itemDescription\n1,01/01/2015,milk\n", encoding="utf-8")
     with pytest.raises(ValueError, match="Unsupported file type"):
         loader.load_from_source(txt_file)
 
@@ -84,12 +84,12 @@ def test_data_loader_validation_and_hash(tmp_path: Path) -> None:
 
     # Missing required column
     bad_cols = tmp_path / "missing_col.csv"
-    bad_cols.write_text("Member_number,Date\n1001,01-01-2015\n", encoding="utf-8")
+    bad_cols.write_text("Member_number,Date\n1001,01/01/2015\n", encoding="utf-8")
     with pytest.raises(ValueError, match="Missing required columns"):
         loader.load_from_source(bad_cols)
 
     # Valid CSV + bytes stream with consistent SHA-256 hash
-    content = b"Member_number,Date,itemDescription\n1001,01-01-2015,Whole Milk\n"
+    content = b"Member_number,Date,itemDescription\n1001,01/01/2015,Whole Milk\n"
     expected_hash = loader.compute_bytes_hash(content)
     df, actual_hash = loader.load_from_source(io.BytesIO(content), file_name="valid.csv")
     assert actual_hash == expected_hash
@@ -104,11 +104,11 @@ def test_data_loader_validation_and_hash(tmp_path: Path) -> None:
 
 def test_data_cleaner_normalization_validation_and_duplicates() -> None:
     """Verify row cleaning, item normalization, invalid row removal, and duplicate retention."""
-    cleaner = DataCleaner(date_format="%d-%m-%Y")
+    cleaner = DataCleaner(date_format="%d/%m/%Y")
     raw_df = pd.DataFrame(
         {
             "Member_number": ["1001", "1001", "1001", "abc", "1002", ""],
-            "Date": ["01-01-2015", "01-01-2015", "01-01-2015", "01-01-2015", "31-02-2015", "02-01-2015"],
+            "Date": ["01/01/2015", "01/01/2015", "01/01/2015", "01/01/2015", "31/02/2015", "02/01/2015"],
             "itemDescription": ["  Whole   Milk ", "whole milk", "bread", "yogurt", "soda", "   "],
         }
     )
@@ -121,7 +121,7 @@ def test_data_cleaner_normalization_validation_and_duplicates() -> None:
     assert result.total_baskets == 1
     assert result.duplicate_records_detected == 1
     assert result.cleaned_df["item_description"].tolist() == ["whole milk", "whole milk", "bread"]
-    assert result.cleaned_df["purchase_date"].tolist() == ["2015-01-01", "2015-01-01", "2015-01-01"]
+    assert result.cleaned_df["purchase_date"].tolist() == ["01/01/2015", "01/01/2015", "01/01/2015"]
 
     # Empty / all-invalid DataFrame
     all_invalid = pd.DataFrame(

@@ -160,16 +160,19 @@ class UserInterface:
         """Invalidate in-memory graph and clear cached analytics/data state after DB writes."""
         self.algorithm_service.mark_dirty(reason=reason)
         st.cache_data.clear()
-
-    def _parse_iso_date(self, iso_str: str | None, fallback: date) -> date:
-        """Convert YYYY-MM-DD string to a Python date object."""
-        if not iso_str:
+            
+    def _parse_date(self, date_str: str | None, fallback: date) -> date:
+        """Convert a DD/MM/YYYY string into a Python date object."""
+        if not date_str:
             return fallback
-        try:
-            return datetime.strptime(iso_str, "%Y-%m-%d").date()
-        except ValueError:
-            return fallback
-
+        text = str(date_str).strip()
+        for fmt in ("%d/%m/%Y", "%d-%m-%Y", "%Y-%m-%d"):
+            try:
+                return datetime.strptime(text, fmt).date()
+            except ValueError:
+                continue
+        return fallback
+        
     def _render_date_range_filter(
         self,
         key_prefix: str,
@@ -178,8 +181,8 @@ class UserInterface:
         """Render unified All Time + Start/End Date filter; All Time maps to dataset min-max dates."""
         min_str, max_str = self.analytics.get_date_bounds()
         today = date.today()
-        min_bound = self._parse_iso_date(min_str, today)
-        max_bound = self._parse_iso_date(max_str, today)
+        min_bound = self._parse_date(min_str, today)
+        max_bound = self._parse_date(max_str, today)
         if min_bound > max_bound:
             min_bound, max_bound = max_bound, min_bound
 
@@ -221,6 +224,7 @@ class UserInterface:
                 "Start Date",
                 min_value=min_bound,
                 max_value=max_bound,
+                format="DD/MM/YYYY",
                 key=start_key,
             )
         with col_end:
@@ -228,6 +232,7 @@ class UserInterface:
                 "End Date",
                 min_value=min_bound,
                 max_value=max_bound,
+                format="DD/MM/YYYY",
                 key=end_key,
             )
 
@@ -235,13 +240,13 @@ class UserInterface:
             return None, None
 
         if st.session_state[all_time_key]:
-            return min_bound.strftime("%Y-%m-%d"), max_bound.strftime("%Y-%m-%d")
+            return min_bound.strftime("%d/%m/%Y"), max_bound.strftime("%d/%m/%Y")
 
         if start_val > end_val:
             st.warning("Start Date is later than End Date; swapping dates for query.")
             start_val, end_val = end_val, start_val
 
-        return start_val.strftime("%Y-%m-%d"), end_val.strftime("%Y-%m-%d")
+        return start_val.strftime("%d/%m/%Y"), end_val.strftime("%d/%m/%Y")
 
     def _paginate_dataframe(
         self,
@@ -571,7 +576,7 @@ class UserInterface:
                         try:
                             created = self.repository.create_record(
                                 member_id=mem_val,
-                                purchase_date=new_purchase_date.strftime("%Y-%m-%d"),
+                                purchase_date=new_purchase_date.strftime("%d/%m/%Y"),
                                 item_description=norm_item,
                             )
                             self.logger.log_record_created(

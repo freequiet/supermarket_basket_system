@@ -27,7 +27,7 @@ class ActivityLogger:
         if not has_target_handler:
             formatter = logging.Formatter(
                 fmt="%(asctime)s %(levelname)s %(message)s",
-                datefmt="%Y-%m-%d %H:%M:%S",
+                datefmt="%d/%m/%Y %H:%M:%S",
             )
             file_handler = logging.FileHandler(self.log_file, encoding="utf-8")
             file_handler.setFormatter(formatter)
